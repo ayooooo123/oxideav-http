@@ -39,4 +39,4 @@ oxideav-source = "0.1"
 # auto-decompressor would consume the `Content-Encoding` evidence
 # before those checks run and redefine every byte count. `rustls` comes
 # in with the `tls` feature (on by default), so https keeps working.
-ureq = { version = "3", default-features = false }
+ureq = { version = "3.5", default-features = false }

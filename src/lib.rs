@@ -224,6 +224,9 @@ pub struct HttpConfig {
     https_only: bool,
     timeout_global: Option<Duration>,
     timeout_connect: Option<Duration>,
+    timeout_per_read: Option<Duration>,
+    timeout_send_request: Option<Duration>,
+    timeout_recv_response: Option<Duration>,
     read_retries: u32,
     seek_drain_max: u64,
     range_probe: bool,
@@ -245,6 +248,9 @@ impl Default for HttpConfig {
             https_only: false,
             timeout_global: None,
             timeout_connect: None,
+            timeout_per_read: None,
+            timeout_send_request: None,
+            timeout_recv_response: None,
             read_retries: 2,
             seek_drain_max: 64 * 1024,
             range_probe: false,
@@ -326,6 +332,22 @@ impl HttpConfig {
     /// Maximum time to establish a connection (TCP + TLS handshake).
     pub fn timeout_connect(&self) -> Option<Duration> {
         self.timeout_connect
+    }
+
+    /// Per-read idle timeout for an individual transport read (restarts on
+    /// every received chunk, suitable for long-lived open-ended range GETs).
+    pub fn timeout_per_read(&self) -> Option<Duration> {
+        self.timeout_per_read
+    }
+
+    /// Maximum time to send the request headers.
+    pub fn timeout_send_request(&self) -> Option<Duration> {
+        self.timeout_send_request
+    }
+
+    /// Maximum time to receive the response status line and headers.
+    pub fn timeout_recv_response(&self) -> Option<Duration> {
+        self.timeout_recv_response
     }
 
     /// Maximum number of transparent range re-requests a single `read`
@@ -442,6 +464,24 @@ impl HttpConfigBuilder {
         self
     }
 
+    /// Per-read idle timeout for each transport read call. None = unlimited.
+    pub fn timeout_per_read(mut self, d: Option<Duration>) -> Self {
+        self.inner.timeout_per_read = d;
+        self
+    }
+
+    /// Timeout for sending the request headers. None = unlimited.
+    pub fn timeout_send_request(mut self, d: Option<Duration>) -> Self {
+        self.inner.timeout_send_request = d;
+        self
+    }
+
+    /// Timeout for receiving the response headers. None = unlimited.
+    pub fn timeout_recv_response(mut self, d: Option<Duration>) -> Self {
+        self.inner.timeout_recv_response = d;
+        self
+    }
+
     /// Cap the transparent mid-body resume re-requests per `read` call
     /// (RFC 9110 §14.2 partial-transfer recovery). Default 2; `0`
     /// surfaces the first transport truncation as an error instead of
@@ -496,7 +536,10 @@ fn agent_from(cfg: &HttpConfig) -> Agent {
     }
     b = b
         .timeout_global(cfg.timeout_global)
-        .timeout_connect(cfg.timeout_connect);
+        .timeout_connect(cfg.timeout_connect)
+        .timeout_per_read(cfg.timeout_per_read)
+        .timeout_send_request(cfg.timeout_send_request)
+        .timeout_recv_response(cfg.timeout_recv_response);
     b.build().new_agent()
 }
 
@@ -3347,13 +3390,18 @@ impl Read for HttpSource {
                 // was incomplete).
                 Ok(_) => None,
                 // A transport-shaped failure mid-body (peer reset /
-                // drop) is the exact partially-failed-transfer case
-                // §14.2 designed byte ranges to recover from.
-                // Anything else (invalid data, interrupted-by-caller
-                // semantics, timeout policy) is not ours to paper
-                // over — propagate.
-                Err(e) if is_transient_read_error(e.kind()) => Some(e),
-                Err(e) => return Err(e),
+                // drop / stalled read timeout) is the exact
+                // partially-failed-transfer case §14.2 designed byte
+                // ranges to recover from.
+                // Anything else is propagated, but we still drop the
+                // failed body so a subsequent read reconnects fresh
+                // instead of staying wedged on a dead transport.
+                Err(e) if is_transient_read_error(&e) => Some(e),
+                Err(e) => {
+                    self.body = None;
+                    self.body_remaining = 0;
+                    return Err(e);
+                }
             };
             self.body = None;
             let missing = self.body_remaining;
@@ -3386,16 +3434,24 @@ impl Read for HttpSource {
 }
 
 /// Errors on the body stream that plausibly mean "the transfer
-/// partially failed" (RFC 9110 §14.2) rather than "the data is bad" —
-/// the only class the read path is willing to transparently resume
-/// across with a fresh range request.
-fn is_transient_read_error(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
+/// partially failed or stalled" (RFC 9110 §14.2) rather than "the data
+/// is bad" — the class the read path transparently resumes across with
+/// a fresh range request.
+fn is_transient_read_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
         io::ErrorKind::UnexpectedEof
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    matches!(
+        err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()),
+        Some(ureq::Error::Timeout(_))
     )
 }
 
@@ -4492,6 +4548,9 @@ mod tests {
         assert!(!c.https_only());
         assert_eq!(c.timeout_global(), None);
         assert_eq!(c.timeout_connect(), None);
+        assert_eq!(c.timeout_per_read(), None);
+        assert_eq!(c.timeout_send_request(), None);
+        assert_eq!(c.timeout_recv_response(), None);
         assert_eq!(c.read_retries(), 2);
         assert_eq!(c.seek_drain_max(), 64 * 1024);
         assert!(!c.range_probe());
@@ -4510,6 +4569,9 @@ mod tests {
             .https_only(true)
             .timeout_global(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_per_read(Some(Duration::from_secs(10)))
+            .timeout_send_request(Some(Duration::from_secs(8)))
+            .timeout_recv_response(Some(Duration::from_secs(12)))
             .read_retries(7)
             .seek_drain_max(123)
             .range_probe(true)
@@ -4524,6 +4586,9 @@ mod tests {
         assert!(c.https_only());
         assert_eq!(c.timeout_global(), Some(Duration::from_secs(30)));
         assert_eq!(c.timeout_connect(), Some(Duration::from_secs(5)));
+        assert_eq!(c.timeout_per_read(), Some(Duration::from_secs(10)));
+        assert_eq!(c.timeout_send_request(), Some(Duration::from_secs(8)));
+        assert_eq!(c.timeout_recv_response(), Some(Duration::from_secs(12)));
         assert_eq!(c.read_retries(), 7);
         assert_eq!(c.seek_drain_max(), 123);
         assert!(c.range_probe());
@@ -5104,6 +5169,90 @@ mod tests {
             log.len(),
             2,
             "read_retries(0) must not re-issue the range: {log:#?}"
+        );
+    }
+
+    #[test]
+    fn local_server_stalled_mid_body_read_times_out_and_resumes_via_range() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        // Reproduce a silently half-open/stalled CDN socket mid-body:
+        // 1. HEAD answers 200 with Content-Length: 10, Accept-Ranges: bytes.
+        // 2. First GET (Range: bytes=0-) sends 4 bytes ("0123") then stalls
+        //    without closing the TCP socket until the test finishes.
+        // 3. With timeout_per_read(200ms) + read_retries(2), HttpSource must
+        //    time out the stalled read, drop the dead body, reconnect with
+        //    Range: bytes=4-, and deliver the remaining 6 bytes ("456789").
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (req_tx, req_rx) = mpsc::channel::<String>();
+
+        let server = std::thread::spawn(move || {
+            let mut held_stalled_sockets = Vec::new();
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut sock, &mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                let _ = req_tx.send(req);
+                match step {
+                    0 => {
+                        let _ = sock.write_all(HEAD_10B_BYTES);
+                    }
+                    1 => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 206 Partial Content\r\n\
+                              Content-Range: bytes 0-9/10\r\n\
+                              Content-Length: 10\r\n\
+                              Connection: close\r\n\
+                              \r\n\
+                              0123",
+                        );
+                        let _ = sock.flush();
+                        // Keep socket open without sending more bytes (simulated stall).
+                        held_stalled_sockets.push(sock);
+                    }
+                    _ => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 206 Partial Content\r\n\
+                              Content-Range: bytes 4-9/10\r\n\
+                              Content-Length: 6\r\n\
+                              Connection: close\r\n\
+                              \r\n\
+                              456789",
+                        );
+                        let _ = sock.flush();
+                    }
+                }
+            }
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(held_stalled_sockets);
+        });
+
+        let uri = format!("http://{addr}/stalled.mp4");
+        let cfg = HttpConfig::builder()
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_per_read(Some(Duration::from_millis(200)))
+            .timeout_recv_response(Some(Duration::from_secs(2)))
+            .read_retries(2)
+            .build();
+        let mut src = HttpSource::open_with_config(&uri, &cfg).expect("open");
+        let mut buf = [0u8; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).expect("must recover across stalled read");
+        assert_eq!(&buf, b"0123456789");
+
+        let _ = done_tx.send(());
+        server.join().expect("server thread");
+
+        let reqs: Vec<String> = req_rx.try_iter().collect();
+        assert_eq!(reqs.len(), 3, "expected HEAD + stalled GET + resume GET: {reqs:#?}");
+        assert!(
+            reqs[2].to_ascii_lowercase().contains("range: bytes=4-"),
+            "resume GET must request bytes=4-, got: {}",
+            reqs[2]
         );
     }
 
