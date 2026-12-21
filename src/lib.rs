@@ -966,6 +966,9 @@ fn call_with_redirects(
 // HttpSource
 // ---------------------------------------------------------------------------
 
+// A proxy can stamp Date with a different clock (§8.8.2.2).
+const PROXY_DATE_SEPARATION_SECS: i64 = 60;
+
 /// Strong validator captured at HEAD construction, used as the
 /// `If-Range` value on subsequent `Range` GETs per RFC 9110 §13.1.5.
 ///
@@ -978,25 +981,24 @@ enum StrongValidator {
     /// `ETag: "<opaque>"` — already verified strong (no `W/` prefix).
     /// Stored as the wire form (with surrounding double quotes).
     Etag(String),
-    /// `Last-Modified: <HTTP-date>` deemed strong by the §8.8.2.2
-    /// "Date - Last-Modified >= 1s" rule. Stored as the wire form.
-    LastModified(String),
+    /// A date that is strong with a shared clock may not be strong
+    /// enough for a subsequent resume through a proxy.
+    LastModified { wire: String, proxy_safe: bool },
 }
 
 impl StrongValidator {
     /// Render as a complete `If-Range` field value.
     fn as_if_range(&self) -> &str {
         match self {
-            StrongValidator::Etag(s) => s,
-            StrongValidator::LastModified(s) => s,
+            Self::Etag(wire) | Self::LastModified { wire, .. } => wire,
         }
     }
 
     fn echoed_by(&self, headers: &ureq::http::HeaderMap) -> bool {
         let name = match self {
             Self::Etag(_) => "etag",
-            Self::LastModified(_) if headers.contains_key("etag") => return false,
-            Self::LastModified(_) => "last-modified",
+            Self::LastModified { .. } if headers.contains_key("etag") => return false,
+            Self::LastModified { .. } => "last-modified",
         };
         let mut values = headers.get_all(name).iter();
         values
@@ -1469,13 +1471,20 @@ impl HttpSource {
     }
 
     /// Resume at the first unread byte with new header and body timeouts.
-    /// Open sockets keep their old deadlines. A tagged source keeps its
-    /// original If-Range value and requires an exact echo on future ranges.
-    /// Without a strong validator, re-probe the size before continuing.
+    /// Keep a strong ETag or a date at least 60 seconds older than Date
+    /// and require an exact echo on further ranges. Otherwise recheck the
+    /// length, even if the original open assumed a shared clock.
     pub fn resume_with_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
         self.knobs.timeout_recv_response = Some(timeout);
         self.knobs.timeout_per_read = Some(timeout);
-        if self.validator.is_none() {
+        self.knobs.require_validator_echo = true;
+        if matches!(
+            self.validator,
+            None | Some(StrongValidator::LastModified {
+                proxy_safe: false,
+                ..
+            })
+        ) {
             let mut next = Self::open_with_config(&self.uri, &self.knobs)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             if next.total_len != self.total_len {
@@ -1489,7 +1498,6 @@ impl HttpSource {
         } else {
             self.body = None;
             self.body_remaining = 0;
-            self.knobs.require_validator_echo = true;
             self.agent = Some(agent_from(&self.knobs));
         }
         Ok(())
@@ -3270,11 +3278,11 @@ fn imf_seconds(d: (i32, u8, u8, u8, u8, u8)) -> i64 {
 ///
 /// Returns `Some(StrongValidator::Etag(_))` when the HEAD's `ETag` is a
 /// syntactically valid strong entity-tag (no `W/` prefix). Only when
-/// there is no ETag, return `Some(StrongValidator::LastModified(_))` if both
+/// there is no ETag, return a modification date if both
 /// `Last-Modified` and `Date` parse as one of the §5.6.7 HTTP-date
 /// forms (IMF-fixdate / rfc850-date / asctime-date — §5.6.7 makes
 /// accepting all three a MUST on recipients) AND the §8.8.2.2
-/// promotion rule holds (`Date >= Last-Modified + 1 second`). The two
+/// separation meets the caller's threshold (1 or 60 seconds). The two
 /// headers do not need to share the same date form. Returns `None`
 /// otherwise — the read path then issues plain Range GETs with no
 /// `If-Range`.
@@ -3295,10 +3303,14 @@ fn derive_strong_validator(
         // form even though §5.6.7 requires senders to emit IMF-fixdate
         // — older proxies and §5.6.7's own "be robust in parsing"
         // guidance mean we still see the obsolete forms in the wild.
-        if let (Some(lm_p), Some(dt_p)) = (parse_http_date(lm), parse_http_date(dt))
-            && imf_seconds(dt_p) - imf_seconds(lm_p) >= min_age_secs
-        {
-            return Some(StrongValidator::LastModified(lm.to_owned()));
+        if let (Some(lm_p), Some(dt_p)) = (parse_http_date(lm), parse_http_date(dt)) {
+            let age = imf_seconds(dt_p) - imf_seconds(lm_p);
+            if age >= min_age_secs {
+                return Some(StrongValidator::LastModified {
+                    wire: lm.to_owned(),
+                    proxy_safe: age >= PROXY_DATE_SEPARATION_SECS,
+                });
+            }
         }
     }
     None
@@ -3385,8 +3397,11 @@ fn validator_with_vary_check(
         .get("date")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
-    // A proxy can stamp Date with a different clock (§8.8.2.2).
-    let min_age_secs = if cfg.require_validator_echo() { 60 } else { 1 };
+    let min_age_secs = if cfg.require_validator_echo() {
+        PROXY_DATE_SEPARATION_SECS
+    } else {
+        1
+    };
     let validator = derive_strong_validator(etag_raw, last_modified, date_hdr, min_age_secs);
     let vary_owned = headers
         .get("vary")
@@ -6335,9 +6350,10 @@ mod tests {
         );
         assert_eq!(
             v,
-            Some(StrongValidator::LastModified(
-                "Sunday, 06-Nov-94 08:49:37 GMT".into()
-            ))
+            Some(StrongValidator::LastModified {
+                wire: "Sunday, 06-Nov-94 08:49:37 GMT".into(),
+                proxy_safe: false,
+            })
         );
     }
 
@@ -6354,9 +6370,10 @@ mod tests {
         );
         assert_eq!(
             v,
-            Some(StrongValidator::LastModified(
-                "Sun Nov  6 08:49:37 1994".into()
-            ))
+            Some(StrongValidator::LastModified {
+                wire: "Sun Nov  6 08:49:37 1994".into(),
+                proxy_safe: false,
+            })
         );
     }
 
@@ -6371,7 +6388,7 @@ mod tests {
             Some("Sunday, 06-Nov-94 08:49:42 GMT"),
             1,
         );
-        assert!(matches!(v, Some(StrongValidator::LastModified(_))));
+        assert!(matches!(v, Some(StrongValidator::LastModified { .. })));
     }
 
     #[test]

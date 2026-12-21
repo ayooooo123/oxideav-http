@@ -373,10 +373,12 @@ on the configuration builder. The client then rejects a conditional
 `206` unless it carries exactly one matching ETag or modification date.
 This can reject a server that omits optional metadata. To change the
 response and read timeouts after startup, call
-`HttpSource::resume_with_read_timeout`. It keeps the original strong
-validator and requires a matching echo on further ranges. Without a
-strong validator, it checks the length again. That check cannot detect
-a replacement of the same size.
+`HttpSource::resume_with_read_timeout`. This enables strict checks even
+if you opened with the defaults. The client keeps a strong ETag or a
+`Last-Modified` value at least 60 seconds older than `Date` and requires
+a matching echo on further ranges. With a more recent date or no strong
+validator, the client checks the length again before it resumes. A length
+check cannot detect a replacement of the same size.
 
 ## Content-negotiation stability (RFC 9110 §12.5.5)
 
