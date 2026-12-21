@@ -6618,6 +6618,28 @@ mod tests {
         \r\n";
 
     #[test]
+    fn weak_etag_precludes_a_date_if_range() {
+        let head = b"HTTP/1.1 200 OK\r\n\
+            Content-Length: 10\r\n\
+            Accept-Ranges: bytes\r\n\
+            ETag: W/\"v1\"\r\n\
+            Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\
+            Date: Sun, 06 Nov 1994 08:50:37 GMT\r\n\
+            Connection: close\r\n\r\n";
+        let (uri, requests) = spawn_script_server(vec![
+            head.to_vec(),
+            make_get_206("bytes 0-9/10", b"0123456789"),
+        ]);
+        let mut source = HttpSource::open(&uri).unwrap();
+        let mut body = [0; 10];
+        source.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"0123456789");
+        let get = requests.try_iter().nth(1).unwrap().to_ascii_lowercase();
+        assert!(get.contains("range: bytes=0-"));
+        assert!(!get.contains("if-range:"), "weak ETag cannot authorize a date");
+    }
+
+    #[test]
     fn local_server_weak_etag_does_not_emit_if_range_header() {
         // §13.1.5: "A client MUST NOT generate an If-Range header
         // field containing an entity tag that is marked as weak."
