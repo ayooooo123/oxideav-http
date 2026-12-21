@@ -66,9 +66,9 @@
 //! ## Mid-stream mutation detection (RFC 9110 §13.1.5)
 //!
 //! When the origin's `HEAD` reply carries a STRONG validator (an ETag
-//! without the `W/` weakness prefix, or a `Last-Modified` whose
-//! companion `Date` header is at least one second later — the §8.8.2.2
-//! promotion rule), every subsequent `Range: bytes=N-` GET is sent
+//! without the `W/` weakness prefix, or, only in the absence of an
+//! ETag, a strong `Last-Modified` per §8.8.2.2), every subsequent
+//! `Range: bytes=N-` GET is sent
 //! with `If-Range: <validator>`. Per §13.1.5 the server then EITHER
 //! satisfies the range (`206 Partial Content` — happy path) OR ignores
 //! `Range` and returns the full new representation (`200 OK`). The
@@ -230,6 +230,7 @@ pub struct HttpConfig {
     read_retries: u32,
     seek_drain_max: u64,
     range_probe: bool,
+    require_validator_echo: bool,
 }
 
 impl Default for HttpConfig {
@@ -254,6 +255,7 @@ impl Default for HttpConfig {
             read_retries: 2,
             seek_drain_max: 64 * 1024,
             range_probe: false,
+            require_validator_echo: false,
         }
     }
 }
@@ -386,6 +388,14 @@ impl HttpConfig {
     pub fn range_probe(&self) -> bool {
         self.range_probe
     }
+
+    /// Require a single matching validator on each conditional 206.
+    /// Useful behind a proxy that might drop If-Range. For a date-only
+    /// validator, allow 60 seconds for clock skew rather than assuming
+    /// the proxy and origin use the same clock. Default `false`.
+    pub fn require_validator_echo(&self) -> bool {
+        self.require_validator_echo
+    }
 }
 
 /// Builder for [`HttpConfig`].
@@ -504,6 +514,13 @@ impl HttpConfigBuilder {
     /// [`HttpConfig::range_probe`]. Default `false`.
     pub fn range_probe(mut self, v: bool) -> Self {
         self.inner.range_probe = v;
+        self
+    }
+
+    /// Require the validator on conditional responses. See
+    /// [`HttpConfig::require_validator_echo`].
+    pub fn require_validator_echo(mut self, v: bool) -> Self {
+        self.inner.require_validator_echo = v;
         self
     }
 
@@ -949,32 +966,45 @@ fn call_with_redirects(
 // HttpSource
 // ---------------------------------------------------------------------------
 
+// A proxy can stamp Date with a different clock (§8.8.2.2).
+const PROXY_DATE_SEPARATION_SECS: i64 = 60;
+
 /// Strong validator captured at HEAD construction, used as the
 /// `If-Range` value on subsequent `Range` GETs per RFC 9110 §13.1.5.
 ///
 /// Per §13.1.5 a client MUST NOT send a weak entity tag in `If-Range`,
-/// and a `Last-Modified`-based `If-Range` is only legitimate when the
-/// `Last-Modified` value is a strong validator per §8.8.2.2 (here:
-/// the HEAD response's `Date` is at least one second after its
-/// `Last-Modified`). When neither condition holds we record `None`
+/// and a `Last-Modified`-based `If-Range` requires both the absence
+/// of an ETag and a strong date per §8.8.2.2. Without one we record `None`
 /// and the GET path goes out without `If-Range`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StrongValidator {
     /// `ETag: "<opaque>"` — already verified strong (no `W/` prefix).
     /// Stored as the wire form (with surrounding double quotes).
     Etag(String),
-    /// `Last-Modified: <HTTP-date>` deemed strong by the §8.8.2.2
-    /// "Date - Last-Modified >= 1s" rule. Stored as the wire form.
-    LastModified(String),
+    /// A date that is strong with a shared clock may not be strong
+    /// enough for a subsequent resume through a proxy.
+    LastModified { wire: String, proxy_safe: bool },
 }
 
 impl StrongValidator {
     /// Render as a complete `If-Range` field value.
     fn as_if_range(&self) -> &str {
         match self {
-            StrongValidator::Etag(s) => s,
-            StrongValidator::LastModified(s) => s,
+            Self::Etag(wire) | Self::LastModified { wire, .. } => wire,
         }
+    }
+
+    fn echoed_by(&self, headers: &ureq::http::HeaderMap) -> bool {
+        let name = match self {
+            Self::Etag(_) => "etag",
+            Self::LastModified { .. } if headers.contains_key("etag") => return false,
+            Self::LastModified { .. } => "last-modified",
+        };
+        let mut values = headers.get_all(name).iter();
+        values
+            .next()
+            .is_some_and(|v| v.as_bytes() == self.as_if_range().as_bytes())
+            && values.next().is_none()
     }
 }
 
@@ -1211,7 +1241,7 @@ impl HttpSource {
                 )));
             }
         }
-        let validator = validator_with_vary_check(&format!("HTTP HEAD {uri}"), headers)?;
+        let validator = validator_with_vary_check(&format!("HTTP HEAD {uri}"), headers, &knobs)?;
         Ok(Self {
             uri: request_uri,
             total_len,
@@ -1406,7 +1436,8 @@ impl HttpSource {
                      {span} (RFC 9110 §8.6)"
             )));
         }
-        let validator = validator_with_vary_check(&format!("HTTP GET probe {uri}"), headers)?;
+        let validator =
+            validator_with_vary_check(&format!("HTTP GET probe {uri}"), headers, knobs)?;
         // The probe response IS the first range response — hand its
         // body to the read path (with span accounting) instead of
         // discarding a perfectly good bytes 0-N transfer.
@@ -1437,6 +1468,39 @@ impl HttpSource {
     /// Temporary redirects (302/303/307) never rewrite it.
     pub fn request_uri(&self) -> &str {
         &self.uri
+    }
+
+    /// Resume at the first unread byte with new header and body timeouts.
+    /// Keep a strong ETag or a date at least 60 seconds older than Date
+    /// and require an exact echo on further ranges. Otherwise recheck the
+    /// length, even if the original open assumed a shared clock.
+    pub fn resume_with_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.knobs.timeout_recv_response = Some(timeout);
+        self.knobs.timeout_per_read = Some(timeout);
+        self.knobs.require_validator_echo = true;
+        if matches!(
+            self.validator,
+            None | Some(StrongValidator::LastModified {
+                proxy_safe: false,
+                ..
+            })
+        ) {
+            let mut next = Self::open_with_config(&self.uri, &self.knobs)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            if next.total_len != self.total_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP resource size changed during resume",
+                ));
+            }
+            next.seek(SeekFrom::Start(self.pos))?;
+            *self = next;
+        } else {
+            self.body = None;
+            self.body_remaining = 0;
+            self.agent = Some(agent_from(&self.knobs));
+        }
+        Ok(())
     }
 
     fn agent_ref(&self) -> &Agent {
@@ -1483,7 +1547,7 @@ impl HttpSource {
         // the response from 206 to 200 (the §13.1.5 short-circuit) and
         // we can surface it as a hard error below rather than silently
         // re-anchor the byte offset against a different representation.
-        let if_range = self.validator.as_ref().map(|v| v.as_if_range().to_owned());
+        let if_range = self.validator.as_ref().map(StrongValidator::as_if_range);
         let sent_if_range = if_range.is_some();
         // RFC 9110 §12.5.3: list only `identity` so a conformant server
         // never applies a content coding — the byte offsets in `Range`
@@ -1492,7 +1556,7 @@ impl HttpSource {
         // about the coded form). See the HEAD-side comment in
         // `open_impl` for the full rationale.
         let mut hdrs: Vec<(&str, &str)> = vec![("Range", &range), ("Accept-Encoding", "identity")];
-        if let Some(v) = if_range.as_deref() {
+        if let Some(v) = if_range {
             // The validator rides along on every hop: 301/302/307/308
             // targets are the same resource at a different URI
             // (RFC 9110 §15.4), so §13.1.5's mutation guard applies to
@@ -1594,8 +1658,15 @@ impl HttpSource {
         // resuming on the new bytes would re-anchor every later
         // file-offset view against a different resource; that's a
         // misalignment bug, not a soft fallback. Surface as fatal.
+        let invalid_range = |message: String| {
+            if sent_if_range && self.knobs.require_validator_echo() {
+                io::Error::new(io::ErrorKind::InvalidData, message)
+            } else {
+                io::Error::other(message)
+            }
+        };
         if status == 200 && sent_if_range {
-            return Err(io::Error::other(format!(
+            return Err(invalid_range(format!(
                 "HTTP 200 {} {}: If-Range validator did not match — \
                  representation changed since HEAD (origin/cache mutation)",
                 uri, range
@@ -1677,18 +1748,18 @@ impl HttpSource {
                 .headers()
                 .get("content-range")
                 .ok_or_else(|| {
-                    io::Error::other(format!("HTTP 206 {} {}: missing Content-Range", uri, range))
+                    invalid_range(format!("HTTP 206 {} {}: missing Content-Range", uri, range))
                 })?
                 .to_str()
                 .map_err(|_| {
-                    io::Error::other(format!(
+                    invalid_range(format!(
                         "HTTP 206 {} {}: non-ASCII Content-Range",
                         uri, range
                     ))
                 })?
                 .to_owned();
             let parsed = parse_byte_content_range(&cr_raw).map_err(|e| {
-                io::Error::other(format!(
+                invalid_range(format!(
                     "HTTP 206 {} {}: invalid Content-Range '{cr_raw}': {e}",
                     uri, range
                 ))
@@ -1697,7 +1768,7 @@ impl HttpSource {
             // server is allowed to satisfy a partial subrange, but
             // not to slide the start.
             if parsed.first != pos {
-                return Err(io::Error::other(format!(
+                return Err(invalid_range(format!(
                     "HTTP 206 {} {}: Content-Range first-byte-pos {} != requested pos {}",
                     uri, range, parsed.first, pos
                 )));
@@ -1708,7 +1779,7 @@ impl HttpSource {
             if let Some(complete) = parsed.complete
                 && complete != total_len
             {
-                return Err(io::Error::other(format!(
+                return Err(invalid_range(format!(
                     "HTTP 206 {} {}: Content-Range complete-length {complete} != known total {total_len}",
                     uri, range
                 )));
@@ -1716,7 +1787,7 @@ impl HttpSource {
             // last-byte-pos must lie inside the representation we
             // expect.
             if parsed.last >= total_len {
-                return Err(io::Error::other(format!(
+                return Err(invalid_range(format!(
                     "HTTP 206 {} {}: Content-Range last-byte-pos {} >= total {}",
                     uri, range, parsed.last, total_len
                 )));
@@ -1733,12 +1804,21 @@ impl HttpSource {
             if let Some(cl) = get_content_length {
                 let expected = parsed.last - parsed.first + 1;
                 if cl != expected {
-                    return Err(io::Error::other(format!(
+                    return Err(invalid_range(format!(
                         "HTTP 206 {} {}: Content-Length {cl} != Content-Range span {expected} \
                          (RFC 9110 §8.6)",
                         uri, range
                     )));
                 }
+            }
+            if self.knobs.require_validator_echo()
+                && let Some(expected) = &self.validator
+                && (!expected.echoed_by(resp.headers())
+                    || resp.headers().get_all("content-range").iter().count() != 1)
+            {
+                return Err(invalid_range(format!(
+                    "HTTP 206 {uri} {range}: missing or conflicting If-Range proof"
+                )));
             }
             // RFC 9110 §15.3.7: a 206 "may only partially satisfy" the
             // range request — the enclosed part is exactly what
@@ -3197,12 +3277,12 @@ fn imf_seconds(d: (i32, u8, u8, u8, u8, u8)) -> i64 {
 /// value per RFC 9110 §13.1.5 + §8.8.2.2 + §8.8.3.
 ///
 /// Returns `Some(StrongValidator::Etag(_))` when the HEAD's `ETag` is a
-/// syntactically valid strong entity-tag (no `W/` prefix). Otherwise
-/// returns `Some(StrongValidator::LastModified(_))` only when both
+/// syntactically valid strong entity-tag (no `W/` prefix). Only when
+/// there is no ETag, return a modification date if both
 /// `Last-Modified` and `Date` parse as one of the §5.6.7 HTTP-date
 /// forms (IMF-fixdate / rfc850-date / asctime-date — §5.6.7 makes
 /// accepting all three a MUST on recipients) AND the §8.8.2.2
-/// promotion rule holds (`Date >= Last-Modified + 1 second`). The two
+/// separation meets the caller's threshold (1 or 60 seconds). The two
 /// headers do not need to share the same date form. Returns `None`
 /// otherwise — the read path then issues plain Range GETs with no
 /// `If-Range`.
@@ -3210,12 +3290,11 @@ fn derive_strong_validator(
     etag: Option<&str>,
     last_modified: Option<&str>,
     date: Option<&str>,
+    min_age_secs: i64,
 ) -> Option<StrongValidator> {
-    if let Some(raw) = etag
-        && let Some((is_weak, wire)) = parse_entity_tag(raw)
-        && !is_weak
-    {
-        return Some(StrongValidator::Etag(wire));
+    if let Some(raw) = etag {
+        let (is_weak, wire) = parse_entity_tag(raw)?;
+        return (!is_weak).then_some(StrongValidator::Etag(wire));
     }
     if let (Some(lm), Some(dt)) = (last_modified, date) {
         // §5.6.7 makes accepting all three HTTP-date forms a MUST on
@@ -3225,11 +3304,12 @@ fn derive_strong_validator(
         // — older proxies and §5.6.7's own "be robust in parsing"
         // guidance mean we still see the obsolete forms in the wild.
         if let (Some(lm_p), Some(dt_p)) = (parse_http_date(lm), parse_http_date(dt)) {
-            // §8.8.2.2: promotion requires Date strictly greater than
-            // Last-Modified (at 1-second resolution). `dt > lm` is the
-            // clippy-idiomatic spelling of `dt >= lm + 1` on integers.
-            if imf_seconds(dt_p) > imf_seconds(lm_p) {
-                return Some(StrongValidator::LastModified(lm.to_owned()));
+            let age = imf_seconds(dt_p) - imf_seconds(lm_p);
+            if age >= min_age_secs {
+                return Some(StrongValidator::LastModified {
+                    wire: lm.to_owned(),
+                    proxy_safe: age >= PROXY_DATE_SEPARATION_SECS,
+                });
             }
         }
     }
@@ -3275,9 +3355,8 @@ fn retry_after_hint_of(headers: &ureq::http::HeaderMap) -> String {
 ///
 /// Validator: ETag takes precedence (§8.8.3 is "more reliable for
 /// validation than a modification date" and the strong/weak
-/// distinction is grammatical); fall back to Last-Modified only when
-/// §8.8.2.2's "Date - Last-Modified >= 1s" rule promotes it from
-/// implicitly-weak to strong.
+/// distinction is grammatical). Only use Last-Modified if ETag is
+/// absent and the date is strong per §8.8.2.2.
 ///
 /// Vary: §12.5.5's wildcard form "signals that other aspects of the
 /// request might have played a role in selecting the response
@@ -3300,11 +3379,16 @@ fn retry_after_hint_of(headers: &ureq::http::HeaderMap) -> String {
 fn validator_with_vary_check(
     ctx: &str,
     headers: &ureq::http::HeaderMap,
+    cfg: &HttpConfig,
 ) -> Result<Option<StrongValidator>> {
-    let etag_raw = headers
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    if cfg.require_validator_echo() {
+        for field in ["etag", "last-modified", "date"] {
+            if headers.get_all(field).iter().count() > 1 {
+                return Err(Error::other(format!("{ctx}: multiple {field} fields")));
+            }
+        }
+    }
+    let etag_raw = headers.get("etag").map(|v| v.to_str().unwrap_or_default());
     let last_modified = headers
         .get("last-modified")
         .and_then(|v| v.to_str().ok())
@@ -3313,7 +3397,12 @@ fn validator_with_vary_check(
         .get("date")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
-    let validator = derive_strong_validator(etag_raw, last_modified, date_hdr);
+    let min_age_secs = if cfg.require_validator_echo() {
+        PROXY_DATE_SEPARATION_SECS
+    } else {
+        1
+    };
+    let validator = derive_strong_validator(etag_raw, last_modified, date_hdr, min_age_secs);
     let vary_owned = headers
         .get("vary")
         .and_then(|v| v.to_str().ok())
@@ -4316,7 +4405,7 @@ pub mod __fuzz {
     /// header values (etag, last-modified, date) so the fuzzer can
     /// drive all 8 input-presence combinations.
     pub fn derive_strong_validator(etag: Option<&str>, lm: Option<&str>, date: Option<&str>) {
-        let _ = super::derive_strong_validator(etag, lm, date);
+        let _ = super::derive_strong_validator(etag, lm, date, 1);
     }
     /// Fuzz-only wrapper for [`super::parse_accept_ranges`] (RFC 9110
     /// §14.3 `acceptable-ranges = 1#range-unit`). Returns a small
@@ -5248,7 +5337,11 @@ mod tests {
         server.join().expect("server thread");
 
         let reqs: Vec<String> = req_rx.try_iter().collect();
-        assert_eq!(reqs.len(), 3, "expected HEAD + stalled GET + resume GET: {reqs:#?}");
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected HEAD + stalled GET + resume GET: {reqs:#?}"
+        );
         assert!(
             reqs[2].to_ascii_lowercase().contains("range: bytes=4-"),
             "resume GET must request bytes=4-, got: {}",
@@ -6253,12 +6346,14 @@ mod tests {
             None,
             Some("Sunday, 06-Nov-94 08:49:37 GMT"),
             Some("Sunday, 06-Nov-94 08:49:42 GMT"),
+            1,
         );
         assert_eq!(
             v,
-            Some(StrongValidator::LastModified(
-                "Sunday, 06-Nov-94 08:49:37 GMT".into()
-            ))
+            Some(StrongValidator::LastModified {
+                wire: "Sunday, 06-Nov-94 08:49:37 GMT".into(),
+                proxy_safe: false,
+            })
         );
     }
 
@@ -6271,12 +6366,14 @@ mod tests {
             None,
             Some("Sun Nov  6 08:49:37 1994"),
             Some("Sun Nov  6 08:49:42 1994"),
+            1,
         );
         assert_eq!(
             v,
-            Some(StrongValidator::LastModified(
-                "Sun Nov  6 08:49:37 1994".into()
-            ))
+            Some(StrongValidator::LastModified {
+                wire: "Sun Nov  6 08:49:37 1994".into(),
+                proxy_safe: false,
+            })
         );
     }
 
@@ -6289,8 +6386,9 @@ mod tests {
             None,
             Some("Sun, 06 Nov 1994 08:49:37 GMT"),
             Some("Sunday, 06-Nov-94 08:49:42 GMT"),
+            1,
         );
-        assert!(matches!(v, Some(StrongValidator::LastModified(_))));
+        assert!(matches!(v, Some(StrongValidator::LastModified { .. })));
     }
 
     #[test]
@@ -6312,24 +6410,21 @@ mod tests {
             Some("\"xyz\""),
             Some("Sun, 06 Nov 1994 08:49:37 GMT"),
             Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+            1,
         );
         assert_eq!(v, Some(StrongValidator::Etag("\"xyz\"".into())));
     }
 
     #[test]
-    fn derive_strong_validator_skips_weak_etag_falls_to_strong_last_modified() {
-        // Weak ETag → not usable for If-Range. Last-Modified is
-        // promotable because Date is 5 s after it.
-        let v = derive_strong_validator(
-            Some("W/\"xyz\""),
-            Some("Sun, 06 Nov 1994 08:49:37 GMT"),
-            Some("Sun, 06 Nov 1994 08:49:42 GMT"),
-        );
+    fn derive_strong_validator_rejects_weak_etag_even_with_strong_date() {
         assert_eq!(
-            v,
-            Some(StrongValidator::LastModified(
-                "Sun, 06 Nov 1994 08:49:37 GMT".into()
-            ))
+            derive_strong_validator(
+                Some("W/\"xyz\""),
+                Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+                Some("Sun, 06 Nov 1994 08:49:42 GMT"),
+                1,
+            ),
+            None
         );
     }
 
@@ -6342,6 +6437,7 @@ mod tests {
             None,
             Some("Sun, 06 Nov 1994 08:49:37 GMT"),
             Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+            1,
         );
         assert_eq!(v, None);
     }
@@ -6350,28 +6446,25 @@ mod tests {
     fn derive_strong_validator_rejects_lm_without_date() {
         // §8.8.2.2 promotion needs both timestamps — without Date we
         // can't reason about clock skew, so stay weak (= None).
-        let v = derive_strong_validator(None, Some("Sun, 06 Nov 1994 08:49:37 GMT"), None);
+        let v = derive_strong_validator(None, Some("Sun, 06 Nov 1994 08:49:37 GMT"), None, 1);
         assert_eq!(v, None);
     }
 
     #[test]
     fn derive_strong_validator_handles_missing_headers() {
-        assert_eq!(derive_strong_validator(None, None, None), None);
+        assert_eq!(derive_strong_validator(None, None, None, 1), None);
     }
 
     #[test]
-    fn derive_strong_validator_skips_malformed_etag_falls_through() {
-        // A malformed ETag is treated as absent — try Last-Modified.
-        let v = derive_strong_validator(
-            Some("not-quoted"),
-            Some("Sun, 06 Nov 1994 08:49:37 GMT"),
-            Some("Sun, 06 Nov 1994 08:49:42 GMT"),
-        );
+    fn malformed_etag_does_not_authorize_a_date() {
         assert_eq!(
-            v,
-            Some(StrongValidator::LastModified(
-                "Sun, 06 Nov 1994 08:49:37 GMT".into()
-            ))
+            derive_strong_validator(
+                Some("not-quoted"),
+                Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+                Some("Sun, 06 Nov 1994 08:49:42 GMT"),
+                1,
+            ),
+            None
         );
     }
 
@@ -6616,6 +6709,293 @@ mod tests {
         ETag: W/\"v1\"\r\n\
         Connection: close\r\n\
         \r\n";
+
+    #[test]
+    fn weak_etag_precludes_a_date_if_range() {
+        let head = b"HTTP/1.1 200 OK\r\n\
+            Content-Length: 10\r\n\
+            Accept-Ranges: bytes\r\n\
+            ETag: W/\"v1\"\r\n\
+            Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\
+            Date: Sun, 06 Nov 1994 08:50:37 GMT\r\n\
+            Connection: close\r\n\r\n";
+        let (uri, requests) = spawn_script_server(vec![
+            head.to_vec(),
+            make_get_206("bytes 0-9/10", b"0123456789"),
+        ]);
+        let mut source = HttpSource::open(&uri).unwrap();
+        let mut body = [0; 10];
+        source.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"0123456789");
+        let get = requests.try_iter().nth(1).unwrap().to_ascii_lowercase();
+        assert!(get.contains("range: bytes=0-"));
+        assert!(
+            !get.contains("if-range:"),
+            "weak ETag cannot authorize a date"
+        );
+    }
+
+    const V1: &str = "ETag: \"v1\"\r\n";
+    const DATED: &str =
+        "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Sun, 06 Nov 1994 08:50:37 GMT\r\n";
+
+    fn metadata(fields: &str, len: u8) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n\
+             {fields}Connection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn partial(fields: &str, body: char) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\
+             {fields}Connection: close\r\n\r\n{body}"
+        )
+        .into_bytes()
+    }
+
+    fn strict_reader(responses: Vec<Vec<u8>>) -> (HttpSource, mpsc::Receiver<String>) {
+        let (uri, requests) = spawn_script_server(responses);
+        let cfg = HttpConfig::builder().require_validator_echo(true).build();
+        (HttpSource::open_with_config(&uri, &cfg).unwrap(), requests)
+    }
+
+    #[test]
+    fn strict_open_rejects_duplicate_validators_on_head() {
+        let cfg = HttpConfig::builder().require_validator_echo(true).build();
+        let fields = format!("{V1}{DATED}");
+        let (uri, _) = spawn_script_server(vec![metadata(&fields, 2)]);
+        assert_eq!(HttpSource::open_with_config(&uri, &cfg).unwrap().len(), 2);
+        for field in fields.lines() {
+            let duplicate = format!("{fields}{field}\r\n");
+            let (uri, _) = spawn_script_server(vec![metadata(&duplicate, 2)]);
+            assert!(
+                HttpSource::open_with_config(&uri, &cfg).is_err(),
+                "accepted repeated {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_enforces_echo_after_default_open() {
+        let range = "Content-Range: bytes 1-1/2\r\n";
+        for head in [metadata(V1, 2), HEAD_405.to_vec()] {
+            let (uri, requests) = spawn_script_server(vec![
+                head,
+                partial(&format!("Content-Range: bytes 0-0/2\r\n{V1}"), 'A'),
+                partial(range, 'Y'),
+            ]);
+            let mut src = HttpSource::open_with_config(&uri, &probe_cfg()).unwrap();
+            let mut byte = [0];
+            src.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"A");
+            src.resume_with_read_timeout(Duration::from_secs(1))
+                .unwrap();
+            let err = src.read(&mut byte).expect_err("accepted a missing echo");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(&byte, b"A");
+            assert_eq!(src.stream_position().unwrap(), 1);
+            let get = requests.try_iter().nth(2).unwrap().to_ascii_lowercase();
+            assert!(get.contains("range: bytes=1-"));
+            assert!(get.contains("if-range: \"v1\""));
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_rejects_an_etag_on_a_date_only_resume() {
+        let (mut src, requests) = strict_reader(vec![
+            metadata(DATED, 2),
+            partial(&format!("Content-Range: bytes 0-0/2\r\n{DATED}"), 'A'),
+            partial(&format!("Content-Range: bytes 1-1/2\r\n{DATED}{V1}"), 'Y'),
+        ]);
+        let mut byte = [0];
+        src.read_exact(&mut byte).unwrap();
+        src.resume_with_read_timeout(Duration::from_secs(1))
+            .unwrap();
+        let err = src.read(&mut byte).expect_err("accepted a new ETag");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(&byte, b"A");
+        assert_eq!(src.stream_position().unwrap(), 1);
+        let get = requests.try_iter().nth(2).unwrap().to_ascii_lowercase();
+        assert!(get.contains("if-range: sun, 06 nov 1994 08:49:37 gmt"));
+    }
+
+    #[test]
+    fn timeout_handoff_rechecks_recent_dates_after_default_open() {
+        // The first GET may assume a shared clock. Resume may not.
+        for (time, recheck) in [
+            ("08:49:38", true),
+            ("08:49:42", true),
+            ("08:50:36", true),
+            ("08:50:37", false),
+        ] {
+            let fields = DATED.replace("08:50:37", time);
+            let mut replies = vec![
+                metadata(&fields, 2),
+                partial(&format!("Content-Range: bytes 0-0/2\r\n{fields}"), 'A'),
+            ];
+            if recheck {
+                replies.push(metadata(&fields, 2));
+            }
+            replies.push(partial(
+                &format!("Content-Range: bytes 1-1/2\r\n{fields}"),
+                'B',
+            ));
+            let (uri, requests) = spawn_script_server(replies);
+            let mut src = HttpSource::open_with_config(&uri, &probe_cfg()).unwrap();
+            let mut buf = [0; 2];
+            src.read_exact(&mut buf[..1]).unwrap();
+            let first = requests.try_iter().nth(1).unwrap().to_ascii_lowercase();
+            assert!(first.contains("if-range: sun, 06 nov 1994 08:49:37 gmt"));
+            src.resume_with_read_timeout(Duration::from_secs(1))
+                .unwrap();
+            if recheck {
+                let head = requests
+                    .try_recv()
+                    .expect("recent date requires a new HEAD");
+                assert!(head.starts_with("HEAD "));
+            }
+            src.read_exact(&mut buf[1..]).unwrap();
+            assert_eq!(&buf, b"AB");
+            let get = requests.try_recv().unwrap().to_ascii_lowercase();
+            assert!(get.contains("range: bytes=1-"));
+            assert_eq!(get.contains("if-range:"), !recheck, "{time}: {get}");
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_keeps_the_original_validator_after_partial_ranges() {
+        for (fields, tag) in [(V1, "\"v1\""), (DATED, "Sun, 06 Nov 1994 08:49:37 GMT")] {
+            let (mut src, requests) = strict_reader(vec![
+                metadata(fields, 3),
+                partial(&format!("Content-Range: bytes 0-0/3\r\n{fields}"), 'A'),
+                partial(&format!("Content-Range: bytes 1-1/*\r\n{fields}"), 'B'),
+                partial(&format!("Content-Range: bytes 2-2/3\r\n{fields}"), 'C'),
+            ]);
+            let mut buf = [0; 3];
+            src.read_exact(&mut buf[..1]).unwrap();
+            src.resume_with_read_timeout(Duration::from_secs(1))
+                .unwrap();
+            src.read_exact(&mut buf[1..]).unwrap();
+            assert_eq!(&buf, b"ABC");
+            let log: Vec<_> = requests.try_iter().collect();
+            assert_eq!(log.len(), 4);
+            assert!(log[0].starts_with("HEAD "));
+            for (pos, request) in log[1..].iter().enumerate() {
+                let request = request.to_ascii_lowercase();
+                assert!(request.contains(&format!("range: bytes={pos}-\r\n")));
+                assert!(request.contains(&format!("if-range: {}\r\n", tag.to_ascii_lowercase())));
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_rejects_unproven_bytes_before_exposing_them() {
+        let range = "Content-Range: bytes 1-1/2\r\n";
+        for reply in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nXY".to_vec(),
+            partial(V1, 'Y'),
+            partial(&format!("{V1}Content-Range: broken\r\n"), 'Y'),
+            partial(&format!("{V1}Content-Range: bytes 0-0/2\r\n"), 'Y'),
+            partial(&format!("{V1}Content-Range: bytes 1-1/3\r\n"), 'Y'),
+            partial(&format!("{V1}{range}{range}"), 'Y'),
+            partial(range, 'Y'),
+            partial(&format!("{range}ETag: W/\"v1\"\r\n"), 'Y'),
+            partial(&format!("{range}ETag: \"V1\"\r\n"), 'Y'),
+            partial(&format!("{range}{V1}ETag: \"v2\"\r\n"), 'Y'),
+        ] {
+            let (mut src, requests) = strict_reader(vec![
+                metadata(V1, 2),
+                partial(&format!("Content-Range: bytes 0-0/2\r\n{V1}"), 'A'),
+                reply,
+            ]);
+            let mut byte = [0];
+            src.read_exact(&mut byte).unwrap();
+            src.resume_with_read_timeout(Duration::from_secs(1))
+                .unwrap();
+            let err = src.read(&mut byte).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+            assert_eq!(byte, [b'A']);
+            assert_eq!(src.stream_position().unwrap(), 1);
+            let get = requests.try_iter().nth(2).unwrap().to_ascii_lowercase();
+            assert!(get.contains("if-range: \"v1\""));
+            assert!(get.contains("range: bytes=1-"));
+        }
+    }
+
+    #[test]
+    fn strict_ranges_check_the_first_and_later_echoes() {
+        for fields in [V1, DATED] {
+            for offset in 0..=1 {
+                let mut replies = vec![metadata(fields, 2)];
+                if offset == 1 {
+                    replies.push(partial(
+                        &format!("Content-Range: bytes 0-0/2\r\n{fields}"),
+                        'A',
+                    ));
+                }
+                replies.push(partial(
+                    &format!("Content-Range: bytes {offset}-{offset}/2\r\n"),
+                    'X',
+                ));
+                let (mut src, _requests) = strict_reader(replies);
+                let mut byte = *b"A";
+                if offset == 1 {
+                    src.read_exact(&mut byte).unwrap();
+                }
+                assert_eq!(
+                    src.read(&mut byte).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(byte, [b'A']);
+                assert_eq!(src.stream_position().unwrap(), offset);
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_without_a_strong_validator_rechecks_size() {
+        let weak = "ETag: W/\"v1\"\r\n";
+        let recent = "Last-Modified: Sun, 06 Nov 1994 08:49:38 GMT\r\nDate: Sun, 06 Nov 1994 08:50:37 GMT\r\n";
+        for fields in ["", weak, &format!("{weak}{DATED}"), recent] {
+            for (len, new_tag) in [(2, ""), (2, V1), (3, "")] {
+                let mut replies = vec![
+                    metadata(fields, 2),
+                    partial("Content-Range: bytes 0-0/2\r\n", 'A'),
+                    metadata(new_tag, len),
+                ];
+                if len == 2 {
+                    replies.push(partial(
+                        &format!("Content-Range: bytes 1-1/2\r\n{new_tag}"),
+                        'B',
+                    ));
+                }
+                let (mut src, requests) = strict_reader(replies);
+                let mut byte = [0];
+                src.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [b'A']);
+                let resumed = src.resume_with_read_timeout(Duration::from_secs(1));
+                if len == 2 {
+                    resumed.unwrap();
+                    src.read_exact(&mut byte).unwrap();
+                    assert_eq!(byte, [b'B']);
+                } else {
+                    assert_eq!(resumed.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(src.stream_position().unwrap(), 1);
+                }
+                let log: Vec<_> = requests.try_iter().collect();
+                assert_eq!(log.len(), if len == 2 { 4 } else { 3 });
+                assert!(!log[1].to_ascii_lowercase().contains("if-range:"));
+                assert!(log[2].starts_with("HEAD "));
+                if len == 2 {
+                    let get = log[3].to_ascii_lowercase();
+                    assert!(get.contains("range: bytes=1-"));
+                    assert_eq!(get.contains("if-range:"), !new_tag.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn local_server_weak_etag_does_not_emit_if_range_header() {
