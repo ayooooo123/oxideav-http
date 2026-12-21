@@ -5322,7 +5322,11 @@ mod tests {
         server.join().expect("server thread");
 
         let reqs: Vec<String> = req_rx.try_iter().collect();
-        assert_eq!(reqs.len(), 3, "expected HEAD + stalled GET + resume GET: {reqs:#?}");
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected HEAD + stalled GET + resume GET: {reqs:#?}"
+        );
         assert!(
             reqs[2].to_ascii_lowercase().contains("range: bytes=4-"),
             "resume GET must request bytes=4-, got: {}",
@@ -6741,6 +6745,109 @@ mod tests {
     }
 
     #[test]
+    fn strict_open_rejects_duplicate_validators_on_head() {
+        let cfg = HttpConfig::builder().require_validator_echo(true).build();
+        let fields = format!("{V1}{DATED}");
+        let (uri, _) = spawn_script_server(vec![metadata(&fields, 2)]);
+        assert_eq!(HttpSource::open_with_config(&uri, &cfg).unwrap().len(), 2);
+        for field in fields.lines() {
+            let duplicate = format!("{fields}{field}\r\n");
+            let (uri, _) = spawn_script_server(vec![metadata(&duplicate, 2)]);
+            assert!(
+                HttpSource::open_with_config(&uri, &cfg).is_err(),
+                "accepted repeated {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_enforces_echo_after_default_open() {
+        let range = "Content-Range: bytes 1-1/2\r\n";
+        for head in [metadata(V1, 2), HEAD_405.to_vec()] {
+            let (uri, requests) = spawn_script_server(vec![
+                head,
+                partial(&format!("Content-Range: bytes 0-0/2\r\n{V1}"), 'A'),
+                partial(range, 'Y'),
+            ]);
+            let mut src = HttpSource::open_with_config(&uri, &probe_cfg()).unwrap();
+            let mut byte = [0];
+            src.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"A");
+            src.resume_with_read_timeout(Duration::from_secs(1))
+                .unwrap();
+            let err = src.read(&mut byte).expect_err("accepted a missing echo");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(&byte, b"A");
+            assert_eq!(src.stream_position().unwrap(), 1);
+            let get = requests.try_iter().nth(2).unwrap().to_ascii_lowercase();
+            assert!(get.contains("range: bytes=1-"));
+            assert!(get.contains("if-range: \"v1\""));
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_rejects_an_etag_on_a_date_only_resume() {
+        let (mut src, requests) = strict_reader(vec![
+            metadata(DATED, 2),
+            partial(&format!("Content-Range: bytes 0-0/2\r\n{DATED}"), 'A'),
+            partial(&format!("Content-Range: bytes 1-1/2\r\n{DATED}{V1}"), 'Y'),
+        ]);
+        let mut byte = [0];
+        src.read_exact(&mut byte).unwrap();
+        src.resume_with_read_timeout(Duration::from_secs(1))
+            .unwrap();
+        let err = src.read(&mut byte).expect_err("accepted a new ETag");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(&byte, b"A");
+        assert_eq!(src.stream_position().unwrap(), 1);
+        let get = requests.try_iter().nth(2).unwrap().to_ascii_lowercase();
+        assert!(get.contains("if-range: sun, 06 nov 1994 08:49:37 gmt"));
+    }
+
+    #[test]
+    fn timeout_handoff_rechecks_recent_dates_after_default_open() {
+        // The first GET may assume a shared clock. Resume may not.
+        for (time, recheck) in [
+            ("08:49:38", true),
+            ("08:49:42", true),
+            ("08:50:36", true),
+            ("08:50:37", false),
+        ] {
+            let fields = DATED.replace("08:50:37", time);
+            let mut replies = vec![
+                metadata(&fields, 2),
+                partial(&format!("Content-Range: bytes 0-0/2\r\n{fields}"), 'A'),
+            ];
+            if recheck {
+                replies.push(metadata(&fields, 2));
+            }
+            replies.push(partial(
+                &format!("Content-Range: bytes 1-1/2\r\n{fields}"),
+                'B',
+            ));
+            let (uri, requests) = spawn_script_server(replies);
+            let mut src = HttpSource::open_with_config(&uri, &probe_cfg()).unwrap();
+            let mut buf = [0; 2];
+            src.read_exact(&mut buf[..1]).unwrap();
+            let first = requests.try_iter().nth(1).unwrap().to_ascii_lowercase();
+            assert!(first.contains("if-range: sun, 06 nov 1994 08:49:37 gmt"));
+            src.resume_with_read_timeout(Duration::from_secs(1))
+                .unwrap();
+            if recheck {
+                let head = requests
+                    .try_recv()
+                    .expect("recent date requires a new HEAD");
+                assert!(head.starts_with("HEAD "));
+            }
+            src.read_exact(&mut buf[1..]).unwrap();
+            assert_eq!(&buf, b"AB");
+            let get = requests.try_recv().unwrap().to_ascii_lowercase();
+            assert!(get.contains("range: bytes=1-"));
+            assert_eq!(get.contains("if-range:"), !recheck, "{time}: {get}");
+        }
+    }
+
+    #[test]
     fn timeout_handoff_keeps_the_original_validator_after_partial_ranges() {
         for (fields, tag) in [(V1, "\"v1\""), (DATED, "Sun, 06 Nov 1994 08:49:37 GMT")] {
             let (mut src, requests) = strict_reader(vec![
@@ -6816,7 +6923,7 @@ mod tests {
                     'X',
                 ));
                 let (mut src, _requests) = strict_reader(replies);
-                let mut byte = [b'A'];
+                let mut byte = *b"A";
                 if offset == 1 {
                     src.read_exact(&mut byte).unwrap();
                 }
