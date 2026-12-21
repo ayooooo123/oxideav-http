@@ -343,9 +343,11 @@ opening `HEAD` and a later `Range` GET. At `HEAD` we capture a
 - An `ETag` is taken as-is when it lacks the `W/` weakness prefix
   (§8.8.3 — weak entity-tags are MUST-NOT for `If-Range` per
   §13.1.5).
-- Failing that, `Last-Modified` is taken only when the companion
-  `Date` header is at least one second after it (§8.8.2.2's
-  promotion rule from "implicitly weak" to "strong"). Both headers
+- Only if the server sends **no ETag** can the client use
+  `Last-Modified`. With a shared clock the `Date` value must be at
+  least one second later (§8.8.2.2). When you enable
+  `require_validator_echo(true)` for a proxy, the client requires
+  at least 60 seconds of separation to allow for clock skew. Both headers
   are parsed through a unified §5.6.7 HTTP-date reader that accepts
   all three forms a recipient MUST accept — IMF-fixdate
   (`Sun, 06 Nov 1994 08:49:37 GMT`), the obsolete `rfc850-date`
@@ -365,6 +367,16 @@ match — representation changed since HEAD" so a downstream demuxer
 never silently re-anchors against a different resource. When no
 `If-Range` was sent (no strong validator at HEAD), the §3.1
 prefix-drain fallback still applies unchanged.
+
+For proxies that can drop `If-Range`, set `require_validator_echo(true)`
+on the configuration builder. The client then rejects a conditional
+`206` unless it carries exactly one matching ETag or modification date.
+This can reject a server that omits optional metadata. To change the
+response and read timeouts after startup, call
+`HttpSource::resume_with_read_timeout`. It keeps the original strong
+validator and requires a matching echo on further ranges. Without a
+strong validator, it checks the length again. That check cannot detect
+a replacement of the same size.
 
 ## Content-negotiation stability (RFC 9110 §12.5.5)
 
