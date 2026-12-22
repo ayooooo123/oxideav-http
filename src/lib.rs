@@ -1439,6 +1439,18 @@ impl HttpSource {
         &self.uri
     }
 
+    /// Replace the response and body read deadlines, resuming at the first
+    /// unread byte. An open response keeps its old socket deadline, so the
+    /// next range must use a new agent. Preserve the original If-Range guard.
+    pub fn resume_with_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.body = None;
+        self.body_remaining = 0;
+        self.knobs.timeout_recv_response = Some(timeout);
+        self.knobs.timeout_per_read = Some(timeout);
+        self.agent = Some(agent_from(&self.knobs));
+        self.issue_range(true)
+    }
+
     fn agent_ref(&self) -> &Agent {
         self.agent.as_ref().unwrap_or_else(|| agent())
     }
@@ -1471,7 +1483,7 @@ impl HttpSource {
         true
     }
 
-    fn issue_range(&mut self) -> io::Result<()> {
+    fn issue_range(&mut self, confirm_size: bool) -> io::Result<()> {
         if self.pos >= self.total_len {
             self.body = None;
             self.body_remaining = 0;
@@ -1631,6 +1643,7 @@ impl HttpSource {
         // self-descriptive and may cover less than the requested
         // open-ended range).
         let mut span = total_len - pos;
+        let mut size_known = get_content_length.is_some();
         if status == 200
             && let Some(cl) = get_content_length
             && cl != total_len
@@ -1693,6 +1706,16 @@ impl HttpSource {
                     uri, range
                 ))
             })?;
+            size_known = parsed.complete.is_some();
+            if confirm_size && let Some(StrongValidator::Etag(expected)) = &self.validator {
+                let mut tags = resp.headers().get_all("etag").iter();
+                if let Some(tag) = tags.next()
+                    && (tag.to_str().ok().map(str::trim) != Some(expected.as_str())
+                        || tags.next().is_some())
+                {
+                    return Err(io::Error::other("HTTP 206: conflicting If-Range validator"));
+                }
+            }
             // first-byte-pos MUST match the position we asked for. The
             // server is allowed to satisfy a partial subrange, but
             // not to slide the start.
@@ -1750,6 +1773,21 @@ impl HttpSource {
             // recovery from partially failed transfers and partial
             // retrieval").
             span = parsed.last - parsed.first + 1;
+        }
+        if confirm_size && !size_known {
+            // An unknown total (e.g. bytes 4-9/*) cannot prove that the
+            // size survived the handoff. Never splice an unchecked body.
+            drop(resp);
+            let mut next = Self::open_with_config(&self.uri, &self.knobs)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            if next.total_len != total_len
+                || (self.validator.is_some() && next.validator != self.validator)
+            {
+                return Err(io::Error::other("HTTP resource changed during resume"));
+            }
+            next.seek(SeekFrom::Start(pos))?;
+            *self = next;
+            return Ok(());
         }
         // ureq 3: Body owns the stream; into_body().into_reader() yields
         // a `Read` that pulls from the wire as bytes are requested.
@@ -3352,7 +3390,7 @@ impl Read for HttpSource {
         let mut attempts: u32 = 0;
         loop {
             if self.body.is_none() {
-                self.issue_range()?;
+                self.issue_range(false)?;
             }
             let body = self.body.as_mut().expect("body just issued");
             // Never read past the span the response declared. With
@@ -5363,6 +5401,75 @@ mod tests {
             "resume GET must carry If-Range: {:?}",
             log[2]
         );
+    }
+
+    #[test]
+    fn timeout_handoff_keeps_the_first_validator_and_offset() {
+        let (uri, requests) = spawn_script_server(vec![
+            HEAD_10B_BYTES_ETAG.to_vec(),
+            make_get_206("bytes 0-9/10", b"0123abcdef"),
+            make_get_206("bytes 4-9/10", b"456789"),
+        ]);
+        let mut src = HttpSource::open(&uri).unwrap();
+        let mut buf = [0; 10];
+        src.read_exact(&mut buf[..4]).unwrap();
+        src.resume_with_read_timeout(Duration::from_secs(1)).unwrap();
+        src.read_exact(&mut buf[4..]).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        let resume = requests.try_iter().nth(2).unwrap().to_ascii_lowercase();
+        assert!(resume.starts_with("get "));
+        assert!(resume.contains("range: bytes=4-"));
+        assert!(resume.contains("if-range: \"v1\""));
+    }
+
+    #[test]
+    fn timeout_handoff_rejects_changed_resources() {
+        for (reply, expected) in [
+            (make_get_206("bytes 4-9/11", b"456789"), "known total"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij".to_vec(), "If-Range validator did not match"),
+            (b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nETag: \"v2\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\nefghij".to_vec(), "conflicting If-Range"),
+        ] {
+            let (uri, _requests) = spawn_script_server(vec![
+                HEAD_10B_BYTES_ETAG.to_vec(),
+                make_get_206("bytes 0-3/10", b"0123"),
+                reply,
+            ]);
+            let mut src = HttpSource::open(&uri).unwrap();
+            src.read_exact(&mut [0; 4]).unwrap();
+            let err = src.resume_with_read_timeout(Duration::from_secs(1)).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(src.stream_position().unwrap(), 4);
+        }
+    }
+
+    #[test]
+    fn timeout_handoff_confirms_wildcard_before_using_more_bytes() {
+        for resized in [false, true] {
+            let mut script = vec![
+                HEAD_10B_BYTES.to_vec(),
+                make_get_206("bytes 0-3/10", b"0123"),
+                make_get_206("bytes 4-9/*", b"abcdef"),
+            ];
+            if resized {
+                script.push(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n".to_vec());
+            } else {
+                script.push(HEAD_10B_BYTES.to_vec());
+                script.push(make_get_206("bytes 4-9/*", b"456789"));
+            }
+            let (uri, requests) = spawn_script_server(script);
+            let mut src = HttpSource::open(&uri).unwrap();
+            let mut buf = [0; 10];
+            src.read_exact(&mut buf[..4]).unwrap();
+            let resume = src.resume_with_read_timeout(Duration::from_secs(1));
+            if resized {
+                assert!(resume.unwrap_err().to_string().contains("changed during resume"));
+            } else {
+                resume.unwrap();
+                src.read_exact(&mut buf[4..]).unwrap();
+                assert_eq!(&buf, b"0123456789");
+            }
+            assert!(requests.try_iter().nth(3).unwrap().starts_with("HEAD "));
+        }
     }
 
     #[test]
