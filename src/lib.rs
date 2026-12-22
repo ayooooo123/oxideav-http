@@ -600,19 +600,22 @@ type WireResponse = ureq::http::Response<ureq::Body>;
 /// (a GET or HEAD request if using HTTP)" (§15.4.4) is exactly what we
 /// were already sending — so every hop re-sends the original method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestMethod {
+enum RequestMethod<'a> {
     Head,
+    /// The initial GET already proved a stream exists; HEAD only
+    /// distinguishes that stream from a seekable finite resource.
+    AdvisoryHead(&'a str),
     Get,
 }
 
 fn send_once(
     agent: &Agent,
-    method: RequestMethod,
+    method: RequestMethod<'_>,
     uri: &str,
     headers: &[(&str, &str)],
 ) -> std::result::Result<WireResponse, ureq::Error> {
     let mut req = match method {
-        RequestMethod::Head => agent.head(uri),
+        RequestMethod::Head | RequestMethod::AdvisoryHead(_) => agent.head(uri),
         RequestMethod::Get => agent.get(uri),
     };
     for (name, value) in headers {
@@ -796,7 +799,7 @@ struct RedirectedResponse {
 /// `label` prefixes every error message (e.g. `"HTTP HEAD http://…"`).
 fn call_with_redirects(
     agent: &Agent,
-    method: RequestMethod,
+    method: RequestMethod<'_>,
     request_uri: &str,
     headers: &[(&str, &str)],
     knobs: &HttpConfig,
@@ -816,7 +819,9 @@ fn call_with_redirects(
     loop {
         let uri_str = current.to_string();
         let resp = send_once(agent, method, &uri_str, headers).map_err(|e| {
-            if hops == 0 {
+            if matches!(method, RequestMethod::AdvisoryHead(target) if target == uri_str) {
+                io::Error::new(io::ErrorKind::Unsupported, format!("{label}: {e}"))
+            } else if hops == 0 {
                 io::Error::other(format!("{label}: {e}"))
             } else {
                 io::Error::other(format!("{label}: redirect hop {hops} ({uri_str}): {e}"))
@@ -978,6 +983,47 @@ impl StrongValidator {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FirstRequest {
+    Head,
+    Range,
+}
+
+impl FirstRequest {
+    fn anchor(self, target: String, ignored: bool) -> Option<RangeAnchor> {
+        match self {
+            Self::Head => None,
+            Self::Range => Some(RangeAnchor { target, ignored }),
+        }
+    }
+
+    // Keep the HEAD-first API's error contract. Range-first callers
+    // may reopen sequentially on Unsupported, never on invalid media.
+    fn representation_error(self, message: String) -> Error {
+        match self {
+            Self::Head => Error::Unsupported(message),
+            Self::Range => Error::other(message),
+        }
+    }
+}
+
+/// Validators describe versions of one resource, not an entire origin.
+struct RangeAnchor {
+    target: String,
+    ignored: bool,
+}
+
+struct IgnoredRange<'a> {
+    final_uri: &'a str,
+    unbounded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HeadLength<'a> {
+    final_uri: &'a str,
+    bytes: u64,
+}
+
 /// `ReadSeek` over an HTTP/HTTPS resource, using `Range` requests.
 pub struct HttpSource {
     /// Request URI for range GETs: the open URI rewritten through the
@@ -989,6 +1035,7 @@ pub struct HttpSource {
     uri: String,
     total_len: u64,
     pos: u64,
+    anchor: Option<RangeAnchor>,
     /// Per-source agent. When `None` we use the shared default agent.
     agent: Option<Agent>,
     /// Strong validator captured at HEAD, replayed as `If-Range` on
@@ -1021,7 +1068,7 @@ impl HttpSource {
     /// once at startup. For one-off overrides without touching the
     /// global agent, use [`HttpSource::open_with_config`].
     pub fn open(uri: &str) -> Result<Self> {
-        Self::open_impl(uri, None)
+        Self::open_impl(uri, None, None, FirstRequest::Head)
     }
 
     /// Open a URL using a one-off agent built from `cfg`.
@@ -1030,10 +1077,26 @@ impl HttpSource {
     /// when it goes out of scope; the process-wide default agent is
     /// unaffected.
     pub fn open_with_config(uri: &str, cfg: &HttpConfig) -> Result<Self> {
-        Self::open_impl(uri, Some(cfg))
+        Self::open_impl(uri, Some(cfg), None, FirstRequest::Head)
     }
 
-    fn open_impl(uri: &str, cfg: Option<&HttpConfig>) -> Result<Self> {
+    /// Start reading immediately with `Range: bytes=0-`. A self-describing
+    /// 206 supplies both the metadata and the first body. Fall back to the
+    /// HEAD handshake for any 200 or a 206 with an unknown total.
+    /// `seek_drain_max` also caps the prefix of any full response the
+    /// server sends in place of a range. Zero disables that drain.
+    /// Only `Error::Unsupported` permits a sequential retry. A coding or
+    /// representation error is fatal regardless of range support.
+    pub fn open_range_first(uri: &str, cfg: &HttpConfig) -> Result<Self> {
+        Self::probe_open(uri, Some(agent_from(cfg)), cfg, None, FirstRequest::Range)
+    }
+
+    fn open_impl(
+        uri: &str,
+        cfg: Option<&HttpConfig>,
+        ignored: Option<IgnoredRange<'_>>,
+        first: FirstRequest,
+    ) -> Result<Self> {
         let scoped: Option<Agent> = cfg.map(agent_from);
         // Driver-behaviour knobs (as opposed to agent-construction
         // knobs) are resolved per open: a scoped config wins, else the
@@ -1054,16 +1117,29 @@ impl HttpSource {
         // real coding fall under rule 3's "not listed" and steering a
         // conformant server to "send a response without any content
         // coding".
+        let live = ignored.as_ref().filter(|i| i.unbounded);
+        let advisory = live.is_some();
         let head_walk = call_with_redirects(
             head_agent,
-            RequestMethod::Head,
+            live.map_or(RequestMethod::Head, |i| {
+                RequestMethod::AdvisoryHead(i.final_uri)
+            }),
             uri,
             &[("Accept-Encoding", "identity")],
             &knobs,
             false,
             &format!("HTTP HEAD {uri}"),
         )
-        .map_err(|e| Error::other(e.to_string()))?;
+        .map_err(|e| {
+            if advisory && e.kind() == io::ErrorKind::Unsupported {
+                Error::Unsupported(e.to_string())
+            } else {
+                Error::other(e.to_string())
+            }
+        })?;
+        // The sticky URI can be the same for two different temporary
+        // targets. Only the responding resource has ignored a GET.
+        let range_ignored = ignored.is_some_and(|i| i.final_uri == head_walk.final_uri);
         // Driver-owned redirect semantics: subsequent range GETs
         // target the open URI rewritten through the chain's permanent
         // (301/308) prefix; temporary hops (302/303/307) are re-walked
@@ -1080,13 +1156,22 @@ impl HttpSource {
             // only that HEAD specifically is off the table. When the
             // caller opted in, learn the metadata from a ranged GET
             // instead.
+            if range_ignored
+                && (status == 405
+                    || status == 501
+                    || (advisory && (status.is_client_error() || status.is_server_error())))
+            {
+                return Err(Error::Unsupported(format!(
+                    "HTTP HEAD {uri}: status {status} after server ignored the range"
+                )));
+            }
             if knobs.range_probe() && (status == 405 || status == 501) {
                 return Self::probe_open(
                     &request_uri,
                     scoped,
                     &knobs,
-                    None,
-                    &format!("after HEAD status {status}"),
+                    Some((&format!("after HEAD status {status}"), None)),
+                    first,
                 );
             }
             // RFC 9110 §10.2.3: when sent with 503 (Service Unavailable),
@@ -1122,7 +1207,7 @@ impl HttpSource {
         // interpretation per RFC 7230 §3.2.4.
         let head_codings = non_identity_codings_in(headers);
         if !head_codings.is_empty() {
-            return Err(Error::Unsupported(format!(
+            return Err(first.representation_error(format!(
                 "HTTP HEAD {uri}: representation carries Content-Encoding {head_codings:?} \
                  despite 'Accept-Encoding: identity' (RFC 9110 §12.5.3); per §8.4 the \
                  Content-Length and byte ranges then describe the coded form, which the \
@@ -1140,13 +1225,13 @@ impl HttpSource {
             // and its worked example names Content-Length as exactly
             // such a field on HEAD. The GET's own metadata is the
             // authoritative fallback when the caller opted in.
-            None if knobs.range_probe() => {
+            None if knobs.range_probe() && !range_ignored => {
                 return Self::probe_open(
                     &request_uri,
                     scoped,
                     &knobs,
-                    None,
-                    "HEAD omitted Content-Length",
+                    Some(("HEAD omitted Content-Length", None)),
+                    first,
                 );
             }
             None => {
@@ -1192,13 +1277,19 @@ impl HttpSource {
                 // for range-capable servers — with the probe opt-in we
                 // exercise that MAY and let an actual 206 (validated
                 // against the HEAD-observed length) prove support.
-                if knobs.range_probe() {
+                if knobs.range_probe() && !range_ignored {
                     return Self::probe_open(
                         &request_uri,
                         scoped,
                         &knobs,
-                        Some(total_len),
-                        "Accept-Ranges absent",
+                        Some((
+                            "Accept-Ranges absent",
+                            Some(HeadLength {
+                                final_uri: &head_walk.final_uri,
+                                bytes: total_len,
+                            }),
+                        )),
+                        first,
                     );
                 }
                 // Without the opt-in, preserve the historical refusal:
@@ -1211,8 +1302,9 @@ impl HttpSource {
                 )));
             }
         }
-        let validator = validator_with_vary_check(&format!("HTTP HEAD {uri}"), headers)?;
+        let validator = validator_with_vary_check(&format!("HTTP HEAD {uri}"), headers, first)?;
         Ok(Self {
+            anchor: first.anchor(head_walk.final_uri, range_ignored),
             uri: request_uri,
             total_len,
             pos: 0,
@@ -1248,9 +1340,10 @@ impl HttpSource {
         uri: &str,
         scoped: Option<Agent>,
         knobs: &HttpConfig,
-        head_total: Option<u64>,
-        why: &str,
+        after_head: Option<(&str, Option<HeadLength<'_>>)>,
+        first: FirstRequest,
     ) -> Result<Self> {
+        let (why, head_total) = after_head.unwrap_or(("initial range", None));
         let probe_agent: &Agent = scoped.as_ref().unwrap_or_else(|| agent());
         // The probe walks redirects like the HEAD it replaces. It is
         // not range-anchored: nothing has been read yet, so even a 303
@@ -1289,6 +1382,7 @@ impl HttpSource {
                 // issued (pos >= total holds from the start), so no
                 // validator is needed.
                 Ok(0) => Ok(Self {
+                    anchor: first.anchor(probe_walk.final_uri, false),
                     uri: request_uri,
                     total_len: 0,
                     pos: 0,
@@ -1309,6 +1403,24 @@ impl HttpSource {
             };
         }
         if status == 200 {
+            if matches!(first, FirstRequest::Range) {
+                let codings = non_identity_codings_in(resp.headers());
+                if !codings.is_empty() {
+                    return Err(Error::other(format!(
+                        "HTTP GET probe {uri}: unexpected Content-Encoding {codings:?}"
+                    )));
+                }
+            }
+            if after_head.is_none() {
+                // Even a chunked GET can have a finite, seekable HEAD.
+                // Do not repeat the ignored range if HEAD is inconclusive.
+                let ignored = IgnoredRange {
+                    final_uri: &probe_walk.final_uri,
+                    unbounded: !resp.headers().contains_key("content-length"),
+                };
+                drop(resp);
+                return Self::open_impl(&request_uri, Some(knobs), Some(ignored), first);
+            }
             return Err(Error::Unsupported(format!(
                 "HTTP GET probe {uri} ({why}): server ignored 'Range: bytes=0-' and answered \
                  200 (RFC 9110 §14.2: 'A server MAY ignore the Range header field') — a \
@@ -1327,7 +1439,7 @@ impl HttpSource {
         // no multipart to a single-range request (§15.3.7.2 MUST NOT).
         let codings = non_identity_codings_in(headers);
         if !codings.is_empty() {
-            return Err(Error::Unsupported(format!(
+            return Err(first.representation_error(format!(
                 "HTTP GET probe {uri} ({why}): representation carries Content-Encoding \
                  {codings:?} despite 'Accept-Encoding: identity' (RFC 9110 §12.5.3); per §8.4 \
                  the byte ranges then describe the coded form, which the driver does not decode"
@@ -1366,6 +1478,17 @@ impl HttpSource {
                 parsed.first
             )));
         }
+        // A temporary redirect can select a different resource on every
+        // request. Only the same target can supply a missing total.
+        let head_total = match head_total {
+            Some(head) if head.final_uri == probe_walk.final_uri => Some(head.bytes),
+            Some(_) if parsed.complete.is_none() => {
+                return Err(Error::other(format!(
+                    "HTTP GET probe {uri}: wildcard total after a change of HEAD target"
+                )));
+            }
+            _ => None,
+        };
         let total_len = match (parsed.complete, head_total) {
             (Some(c), Some(t)) if c != t => {
                 return Err(Error::other(format!(
@@ -1377,6 +1500,10 @@ impl HttpSource {
             // The probe server used the §14.4 '*' form but a
             // successful HEAD already measured the resource.
             (None, Some(t)) => t,
+            (None, None) if after_head.is_none() => {
+                drop(resp);
+                return Self::open_impl(&request_uri, Some(knobs), None, first);
+            }
             (None, None) => {
                 return Err(Error::Unsupported(format!(
                     "HTTP GET probe {uri} ({why}): Content-Range complete-length is '*' and no \
@@ -1406,12 +1533,14 @@ impl HttpSource {
                      {span} (RFC 9110 §8.6)"
             )));
         }
-        let validator = validator_with_vary_check(&format!("HTTP GET probe {uri}"), headers)?;
+        let validator =
+            validator_with_vary_check(&format!("HTTP GET probe {uri}"), headers, first)?;
         // The probe response IS the first range response — hand its
         // body to the read path (with span accounting) instead of
         // discarding a perfectly good bytes 0-N transfer.
         let reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
         Ok(Self {
+            anchor: first.anchor(probe_walk.final_uri, false),
             uri: request_uri,
             total_len,
             pos: 0,
@@ -1516,9 +1645,6 @@ impl HttpSource {
         let resp = walk.resp;
         // Error diagnostics below name the URI that actually answered.
         let uri = walk.final_uri;
-        if walk.next_request_uri != self.uri {
-            self.uri = walk.next_request_uri;
-        }
         let status = resp.status();
         // RFC 9110 §15.5.17: a 416 (Range Not Satisfiable) means the
         // server has rejected our requested range. §14.4 SHOULDs a
@@ -1563,6 +1689,33 @@ impl HttpSource {
                 uri, range
             )));
         }
+        // A transient failure at an intermediate hop says nothing about
+        // the media target. Commit the redirect only for a media response.
+        if let Some(anchor) = &self.anchor {
+            if anchor.target != uri {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "HTTP If-Range: final resource changed after open",
+                ));
+            }
+            if status == 206
+                && let Some(StrongValidator::Etag(expected)) = &self.validator
+            {
+                let mut tags = resp.headers().get_all("etag").iter();
+                if let Some(tag) = tags.next()
+                    && (tag.to_str().ok().map(str::trim) != Some(expected.as_str())
+                        || tags.next().is_some())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "HTTP 206: conflicting If-Range validator",
+                    ));
+                }
+            }
+        }
+        if walk.next_request_uri != self.uri {
+            self.uri = walk.next_request_uri;
+        }
         // RFC 9110 §8.4 + §12.5.3: we sent `Accept-Encoding: identity`,
         // so a response that nevertheless carries a real content coding
         // means the server ignored the field. Every byte the reader is
@@ -1588,18 +1741,27 @@ impl HttpSource {
                 uri, range
             )));
         }
-        // RFC 9110 §13.1.5: when we sent `If-Range`, a 200 means the
-        // server's current validator did NOT match ours — i.e. the
-        // representation has been replaced since HEAD. Silently
-        // resuming on the new bytes would re-anchor every later
-        // file-offset view against a different resource; that's a
-        // misalignment bug, not a soft fallback. Surface as fatal.
+        // A 200 after If-Range normally means mutation. Only an origin
+        // already seen ignoring ranges can prove otherwise, and only by
+        // echoing exactly one identical strong entity tag.
         if status == 200 && sent_if_range {
-            return Err(io::Error::other(format!(
-                "HTTP 200 {} {}: If-Range validator did not match — \
-                 representation changed since HEAD (origin/cache mutation)",
-                uri, range
-            )));
+            let mut tags = resp.headers().get_all("etag").iter();
+            let same = self.anchor.as_ref().is_some_and(|a| a.ignored)
+                && matches!(&self.validator, Some(StrongValidator::Etag(expected))
+                    if tags.next().and_then(|v| v.to_str().ok()).map(str::trim)
+                        == Some(expected.as_str()) && tags.next().is_none());
+            if !same {
+                let msg = format!(
+                    "HTTP 200 {} {}: If-Range validator did not match — \
+                     representation changed since HEAD (origin/cache mutation)",
+                    uri, range
+                );
+                return Err(if self.anchor.is_none() {
+                    io::Error::other(msg)
+                } else {
+                    io::Error::new(io::ErrorKind::Unsupported, msg)
+                });
+            }
         }
         let pos = self.pos;
         let total_len = self.total_len;
@@ -1620,10 +1782,17 @@ impl HttpSource {
         // to ignore) Range MAY answer a range request with a full 200
         // response. In that case we must drop the prefix [0, self.pos)
         // before exposing bytes to the reader so the demuxer keeps a
-        // consistent file-offset view. We only walk this branch when
-        // we did NOT send If-Range; a 200 with If-Range is the
-        // mid-stream-mutation case handled above.
+        // consistent file-offset view. The range-first caller may own
+        // its own cancellable drain; never read past its prefix budget.
         let skip_prefix = if status == 200 { pos } else { 0 };
+        if self.anchor.is_some() && skip_prefix > self.knobs.seek_drain_max() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "HTTP 200 {uri} {range}: server ignored Range; prefix {skip_prefix} exceeds drain limit"
+                ),
+            ));
+        }
         // Bytes the response body promises beyond the prefix drain. For
         // the 200 fallback that is the whole remainder of the
         // representation; the 206 branch below narrows it to the
@@ -3300,7 +3469,11 @@ fn retry_after_hint_of(headers: &ureq::http::HeaderMap) -> String {
 fn validator_with_vary_check(
     ctx: &str,
     headers: &ureq::http::HeaderMap,
+    first: FirstRequest,
 ) -> Result<Option<StrongValidator>> {
+    if matches!(first, FirstRequest::Range) && headers.get_all("etag").iter().nth(1).is_some() {
+        return Err(Error::other(format!("{ctx}: ambiguous ETag")));
+    }
     let etag_raw = headers
         .get("etag")
         .and_then(|v| v.to_str().ok())
@@ -3322,7 +3495,7 @@ fn validator_with_vary_check(
         && parse_vary(vary_raw) == Vary::Wildcard
         && validator.is_none()
     {
-        return Err(Error::Unsupported(format!(
+        return Err(first.representation_error(format!(
             "{ctx}: response carries 'Vary: *' (RFC 9110 §12.5.5) with no \
                  strong validator (ETag / promotable Last-Modified) — the origin warns the \
                  representation may be selected on aspects outside the message syntax, so a \
@@ -5248,7 +5421,11 @@ mod tests {
         server.join().expect("server thread");
 
         let reqs: Vec<String> = req_rx.try_iter().collect();
-        assert_eq!(reqs.len(), 3, "expected HEAD + stalled GET + resume GET: {reqs:#?}");
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected HEAD + stalled GET + resume GET: {reqs:#?}"
+        );
         assert!(
             reqs[2].to_ascii_lowercase().contains("range: bytes=4-"),
             "resume GET must request bytes=4-, got: {}",
@@ -5800,6 +5977,415 @@ mod tests {
         assert!(err.to_string().contains("status 405"), "wrong error: {err}");
         let log: Vec<String> = reqs.try_iter().collect();
         assert_eq!(log.len(), 1, "no probe without the opt-in: {log:#?}");
+    }
+
+    #[test]
+    fn range_first_reuses_the_first_body_and_guards_the_next_range() {
+        let (uri, reqs) = spawn_script_server(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\n\
+              Content-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123"
+                .to_vec(),
+            make_get_206("bytes 4-9/10", b"456789"),
+        ]);
+        let mut src = HttpSource::open_range_first(&uri, &probe_cfg()).unwrap();
+        assert_eq!(src.len(), 10);
+        let mut buf = [0; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        let log: Vec<_> = reqs
+            .try_iter()
+            .map(|req| req.to_ascii_lowercase())
+            .collect();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("get ") && log[0].contains("range: bytes=0-"));
+        assert!(log[1].contains("range: bytes=4-") && log[1].contains("if-range: \"v1\""));
+    }
+
+    #[test]
+    fn range_first_uses_head_only_when_the_response_cannot_supply_the_total() {
+        for first in [
+            make_get_206("bytes 0-3/*", b"0123"),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0123".to_vec(),
+        ] {
+            let (uri, reqs) = spawn_script_server(vec![
+                first,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\n\
+                  Connection: close\r\n\r\n"
+                    .to_vec(),
+                make_get_206("bytes 0-3/4", b"abcd"),
+            ]);
+            let mut src = HttpSource::open_range_first(&uri, &probe_cfg()).unwrap();
+            let mut buf = [0; 4];
+            std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+            assert_eq!(&buf, b"abcd");
+            let methods: Vec<_> = reqs
+                .try_iter()
+                .map(|req| req.split(' ').next().unwrap().to_owned())
+                .collect();
+            assert_eq!(methods, ["GET", "HEAD", "GET"]);
+        }
+    }
+
+    #[test]
+    fn range_first_head_fallback_keeps_the_redirect_anchor_and_finite_chunked_body() {
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+            Connection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n";
+        for code in [301, 303, 308] {
+            for first in [chunked.to_vec(), make_get_206("bytes 0-3/*", b"0123")] {
+                let (uri, reqs) = spawn_script_server(vec![
+                    redirect_bytes(code, "/movie"),
+                    first,
+                    HEAD_10B_BYTES.to_vec(),
+                    chunked.to_vec(),
+                ]);
+                let mut src = HttpSource::open_range_first(&uri, &probe_cfg()).unwrap();
+                assert!(src.request_uri().ends_with("/movie"));
+                assert_eq!(src.len(), 10);
+                std::io::Seek::seek(&mut src, SeekFrom::Start(4)).unwrap();
+                let mut buf = [0; 6];
+                std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+                assert_eq!(&buf, b"456789");
+                let log: Vec<_> = reqs.try_iter().collect();
+                assert_eq!(log.len(), 4);
+                assert!(log[1].starts_with("GET /movie "));
+                assert!(log[2].starts_with("HEAD /movie "));
+                assert!(log[3].starts_with("GET /movie "));
+                assert!(log[3].to_ascii_lowercase().contains("range: bytes=4-"));
+            }
+        }
+    }
+
+    #[test]
+    fn range_first_does_not_repeat_an_ignored_range_when_head_is_inconclusive() {
+        for head in [
+            HEAD_405.to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec(),
+        ] {
+            let (uri, reqs) = spawn_script_server(vec![
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nlive".to_vec(),
+                head,
+            ]);
+            assert!(matches!(
+                HttpSource::open_range_first(&uri, &probe_cfg()),
+                Err(Error::Unsupported(_))
+            ));
+            let methods: Vec<_> = reqs
+                .try_iter()
+                .map(|req| req.split(' ').next().unwrap().to_owned())
+                .collect();
+            assert_eq!(methods, ["GET", "HEAD"]);
+        }
+    }
+
+    #[test]
+    fn range_first_advisory_head_does_not_hide_live_or_redirect_errors() {
+        for head in [
+            Vec::new(),
+            b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".to_vec(),
+        ] {
+            for live in [true, false] {
+                let first = if live {
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nlive\r\n0\r\n\r\n".to_vec()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfile"
+                        .to_vec()
+                };
+                let (uri, _) = spawn_script_server(vec![first, head.clone()]);
+                let err = HttpSource::open_range_first(&uri, &probe_cfg())
+                    .err()
+                    .unwrap();
+                assert_eq!(matches!(err, Error::Unsupported(_)), live, "{err}");
+            }
+        }
+        let (uri, _) = spawn_script_server(vec![
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nlive".to_vec(),
+            redirect_bytes(303, "/loop"),
+            redirect_bytes(303, "/loop"),
+        ]);
+        let err = HttpSource::open_range_first(&uri, &probe_cfg())
+            .err()
+            .unwrap();
+        assert!(!matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("cyclical"));
+    }
+
+    #[test]
+    fn range_first_live_head_disconnect_applies_only_at_the_stream_uri() {
+        for target in ["/live", "/other"] {
+            let (uri, requests) = spawn_script_server(vec![
+                redirect_bytes(302, "/live"),
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nlive".to_vec(),
+                redirect_bytes(302, target),
+                Vec::new(),
+            ]);
+            let err = HttpSource::open_range_first(&uri, &probe_cfg())
+                .err()
+                .unwrap();
+            assert_eq!(
+                matches!(err, Error::Unsupported(_)),
+                target == "/live",
+                "{err}"
+            );
+            assert!(
+                requests
+                    .try_iter()
+                    .last()
+                    .unwrap()
+                    .starts_with(&format!("HEAD {target} "))
+            );
+        }
+    }
+
+    #[test]
+    fn range_first_equal_etags_do_not_cross_resources_or_ambiguous_heads() {
+        for (target, extra) in [("/a", ""), ("/b", ""), ("/a", "ETag: \"v2\"\r\n")] {
+            let mut script = vec![
+                redirect_bytes(302, "/a"),
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfilm".to_vec(),
+                redirect_bytes(302, "/a"),
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n{extra}Connection: close\r\n\r\n").into_bytes(),
+            ];
+            if extra.is_empty() {
+                script.push(redirect_bytes(302, target));
+                let body = if target == "/a" { "film" } else { "junk" };
+                script.push(format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}").into_bytes());
+            }
+            let (uri, requests) = spawn_script_server(script);
+            let opened = HttpSource::open_range_first(&uri, &probe_cfg());
+            if !extra.is_empty() {
+                assert!(opened.err().unwrap().to_string().contains("ambiguous ETag"));
+                assert_eq!(requests.try_iter().count(), 4);
+                continue;
+            }
+            let mut src = opened.unwrap();
+            let mut buf = [0; 4];
+            let read = std::io::Read::read_exact(&mut src, &mut buf);
+            if target == "/a" {
+                read.unwrap();
+                assert_eq!(&buf, b"film");
+            } else {
+                assert!(read.unwrap_err().to_string().contains("If-Range"));
+                assert_eq!(buf, [0; 4]);
+            }
+            assert_eq!(requests.try_iter().count(), 6);
+        }
+    }
+
+    #[test]
+    fn range_first_resume_checks_the_final_resource_before_a_206() {
+        for ignored in [false, true] {
+            for (target, tag) in [("/a", "v1"), ("/b", "v1"), ("/a", "v2")] {
+                let mut script = Vec::new();
+                if ignored {
+                    script.extend([
+                        redirect_bytes(302, "/a"),
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfilm".to_vec(),
+                        redirect_bytes(302, "/a"),
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".to_vec(),
+                    ]);
+                }
+                let first = if ignored {
+                    "200 OK"
+                } else {
+                    "206 Partial Content\r\nContent-Range: bytes 0-3/4"
+                };
+                script.push(redirect_bytes(302, "/a"));
+                script.push(
+                    format!("HTTP/1.1 {first}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nfi")
+                        .into_bytes(),
+                );
+                script.push(redirect_bytes(302, target));
+                let same = target == "/a" && tag == "v1";
+                let tail = if same { "lm" } else { "xx" };
+                script.push(format!("HTTP/1.1 206 Partial Content\r\nETag: \"{tag}\"\r\nContent-Range: bytes 2-3/4\r\nConnection: close\r\n\r\n{tail}").into_bytes());
+                let (uri, requests) = spawn_script_server(script);
+                let mut src = HttpSource::open_range_first(&uri, &probe_cfg()).unwrap();
+                let mut buf = [0; 4];
+                std::io::Read::read_exact(&mut src, &mut buf[..2]).unwrap();
+                assert_eq!(&buf[..2], b"fi");
+                let result = std::io::Read::read_exact(&mut src, &mut buf[2..]);
+                if same {
+                    result.unwrap();
+                    assert_eq!(&buf, b"film");
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+                    assert_eq!(&buf[2..], &[0, 0]);
+                }
+                let last = requests.try_iter().last().unwrap().to_ascii_lowercase();
+                assert!(last.contains("range: bytes=2-") && last.contains("if-range: \"v1\""));
+            }
+        }
+    }
+
+    #[test]
+    fn range_first_does_not_offer_sequential_fallback_for_invalid_representations() {
+        for invalid in [
+            "Content-Encoding: gzip",
+            "Vary: *",
+            "ETag: \"a\"\r\nETag: \"b\"",
+        ] {
+            for head in [false, true] {
+                let mut script = Vec::new();
+                let status = if head {
+                    script.push(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfilm".to_vec());
+                    "200 OK\r\nAccept-Ranges: bytes"
+                } else {
+                    "206 Partial Content\r\nContent-Range: bytes 0-3/4"
+                };
+                script.push(format!("HTTP/1.1 {status}\r\n{invalid}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfilm").into_bytes());
+                let (uri, requests) = spawn_script_server(script);
+                let e = HttpSource::open_range_first(&uri, &probe_cfg())
+                    .err()
+                    .unwrap();
+                assert!(!matches!(e, Error::Unsupported(_)), "{e}");
+                assert!(
+                    e.to_string().contains(invalid.split(':').next().unwrap()),
+                    "{e}"
+                );
+                assert_eq!(requests.try_iter().count(), if head { 2 } else { 1 });
+            }
+        }
+    }
+
+    #[test]
+    fn range_first_uses_only_the_responder_length_after_a_temporary_redirect() {
+        for complete in ["*", "8"] {
+            let (uri, requests) = spawn_script_server(vec![
+                make_get_206("bytes 0-3/*", b"junk"),
+                redirect_bytes(302, "/a"),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec(),
+                redirect_bytes(302, "/b"),
+                make_get_206(&format!("bytes 0-3/{complete}"), b"film"),
+            ]);
+            let opened = HttpSource::open_range_first(&uri, &probe_cfg());
+            if complete == "*" {
+                let e = opened.err().expect("cannot borrow /a's length for /b");
+                assert!(!matches!(e, Error::Unsupported(_)));
+                assert!(e.to_string().contains("change of HEAD target"), "{e}");
+            } else {
+                let mut src = opened.unwrap();
+                assert_eq!(src.len(), 8);
+                let mut buf = [0; 4];
+                std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+                assert_eq!(&buf, b"film");
+            }
+            let seen: Vec<_> = requests.try_iter().collect();
+            assert_eq!(seen.len(), 5);
+            assert!(seen[2].starts_with("HEAD /a "));
+            assert!(seen[4].starts_with("GET /b "));
+        }
+    }
+
+    #[test]
+    fn range_first_retries_after_a_temporary_redirector_fails() {
+        let (uri, requests) = spawn_script_server(vec![
+            redirect_bytes(302, "/film"),
+            make_get_206("bytes 0-1/4", b"fi"),
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            redirect_bytes(302, "/film"),
+            make_get_206("bytes 2-3/4", b"lm"),
+        ]);
+        let mut src = HttpSource::open_range_first(&uri, &probe_cfg()).unwrap();
+        let mut buf = [0; 4];
+        std::io::Read::read_exact(&mut src, &mut buf[..2]).unwrap();
+        let err = std::io::Read::read(&mut src, &mut buf[2..]).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("503"), "{err}");
+        std::io::Read::read_exact(&mut src, &mut buf[2..]).unwrap();
+        assert_eq!(&buf, b"film");
+        let seen: Vec<_> = requests.try_iter().collect();
+        assert_eq!(seen.len(), 5);
+        for req in &seen[2..] {
+            assert!(req.to_ascii_lowercase().contains("range: bytes=2-"));
+        }
+    }
+
+    #[test]
+    fn range_first_reprobes_a_different_head_target() {
+        let (uri, requests) = spawn_script_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\njunk".to_vec(),
+            redirect_bytes(303, "/movie"),
+            HEAD_405.to_vec(),
+            make_get_206("bytes 0-3/4", b"film"),
+        ]);
+        let mut src = HttpSource::open_range_first(&uri, &probe_cfg()).unwrap();
+        let mut buf = [0; 4];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"film");
+        assert!(src.request_uri().ends_with("/movie"));
+        let reqs: Vec<_> = requests.try_iter().collect();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[2].starts_with("HEAD /movie "));
+        assert!(reqs[3].starts_with("GET /movie "));
+    }
+
+    #[test]
+    fn range_first_ignored_range_requires_the_same_strong_etag() {
+        for tag in [
+            "ETag: \"v1\"\r\n",
+            "",
+            "ETag: W/\"v1\"\r\n",
+            "ETag: \"v2\"\r\n",
+            "ETag: \"v1\"\r\nETag: \"v2\"\r\n",
+        ] {
+            let (uri, requests) = spawn_script_server(vec![
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".to_vec(),
+                format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n{tag}Connection: close\r\n\r\n4\r\nfilm\r\n0\r\n\r\n").into_bytes(),
+            ]);
+            let mut src = HttpSource::open_range_first(&uri, &probe_cfg()).unwrap();
+            let mut buf = [0; 4];
+            let read = std::io::Read::read_exact(&mut src, &mut buf);
+            if tag == "ETag: \"v1\"\r\n" {
+                read.unwrap();
+                assert_eq!(&buf, b"film");
+            } else {
+                assert!(read.unwrap_err().to_string().contains("If-Range"));
+                assert_eq!(buf, [0; 4]);
+            }
+            assert!(
+                requests
+                    .try_iter()
+                    .last()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("if-range: \"v1\"")
+            );
+        }
+    }
+
+    #[test]
+    fn range_first_rejects_an_ignored_seek_before_reading_the_prefix() {
+        let (uri, requests) = spawn_script_server(vec![
+            make_get_206("bytes 0-2/10", b"012"),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_vec(),
+            make_get_206("bytes 2-3/10", b"23"),
+        ]);
+        let cfg = HttpConfig::builder()
+            .range_probe(true)
+            .seek_drain_max(0)
+            .build();
+        let mut src = HttpSource::open_range_first(&uri, &cfg).unwrap();
+        std::io::Seek::seek(&mut src, SeekFrom::Start(5)).unwrap();
+        let mut buf = [0; 2];
+        let e = std::io::Read::read(&mut src, &mut buf).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        std::io::Seek::seek(&mut src, SeekFrom::Start(2)).unwrap();
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"23");
+        assert_eq!(requests.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn range_first_refuses_a_misaligned_body() {
+        let (uri, reqs) = spawn_script_server(vec![make_get_206("bytes 1-3/4", b"123")]);
+        let Err(e) = HttpSource::open_range_first(&uri, &probe_cfg()) else {
+            panic!("misaligned first range was accepted");
+        };
+        assert!(e.to_string().contains("first-byte-pos"));
+        assert_eq!(reqs.try_iter().count(), 1);
     }
 
     #[test]
