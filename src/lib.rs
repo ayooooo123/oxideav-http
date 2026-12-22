@@ -1033,6 +1033,14 @@ impl HttpSource {
         Self::open_impl(uri, Some(cfg))
     }
 
+    /// Open for immediate reading. A single `Range: bytes=0-` GET
+    /// normally supplies both the representation length and the first
+    /// bytes. Fall back to the HEAD handshake if only it can tell us
+    /// the length or establish support for seeking.
+    pub fn open_ranged(uri: &str, cfg: &HttpConfig) -> Result<Self> {
+        Self::probe_open(uri, Some(agent_from(cfg)), cfg, None, None)
+    }
+
     fn open_impl(uri: &str, cfg: Option<&HttpConfig>) -> Result<Self> {
         let scoped: Option<Agent> = cfg.map(agent_from);
         // Driver-behaviour knobs (as opposed to agent-construction
@@ -1086,7 +1094,7 @@ impl HttpSource {
                     scoped,
                     &knobs,
                     None,
-                    &format!("after HEAD status {status}"),
+                    Some(&format!("after HEAD status {status}")),
                 );
             }
             // RFC 9110 §10.2.3: when sent with 503 (Service Unavailable),
@@ -1146,7 +1154,7 @@ impl HttpSource {
                     scoped,
                     &knobs,
                     None,
-                    "HEAD omitted Content-Length",
+                    Some("HEAD omitted Content-Length"),
                 );
             }
             None => {
@@ -1198,7 +1206,7 @@ impl HttpSource {
                         scoped,
                         &knobs,
                         Some(total_len),
-                        "Accept-Ranges absent",
+                        Some("Accept-Ranges absent"),
                     );
                 }
                 // Without the opt-in, preserve the historical refusal:
@@ -1249,8 +1257,9 @@ impl HttpSource {
         scoped: Option<Agent>,
         knobs: &HttpConfig,
         head_total: Option<u64>,
-        why: &str,
+        after_head: Option<&str>,
     ) -> Result<Self> {
+        let why = after_head.unwrap_or("initial range");
         let probe_agent: &Agent = scoped.as_ref().unwrap_or_else(|| agent());
         // The probe walks redirects like the HEAD it replaces. It is
         // not range-anchored: nothing has been read yet, so even a 303
@@ -1309,6 +1318,12 @@ impl HttpSource {
             };
         }
         if status == 200 {
+            // Some servers serve the entire file at offset zero but
+            // support ranges elsewhere. Preserve the HEAD path for them.
+            if after_head.is_none() && resp.headers().contains_key("content-length") {
+                drop(resp);
+                return Self::open_with_config(uri, knobs);
+            }
             return Err(Error::Unsupported(format!(
                 "HTTP GET probe {uri} ({why}): server ignored 'Range: bytes=0-' and answered \
                  200 (RFC 9110 §14.2: 'A server MAY ignore the Range header field') — a \
@@ -1377,6 +1392,10 @@ impl HttpSource {
             // The probe server used the §14.4 '*' form but a
             // successful HEAD already measured the resource.
             (None, Some(t)) => t,
+            (None, None) if after_head.is_none() => {
+                drop(resp);
+                return Self::open_with_config(uri, knobs);
+            }
             (None, None) => {
                 return Err(Error::Unsupported(format!(
                     "HTTP GET probe {uri} ({why}): Content-Range complete-length is '*' and no \
@@ -5789,6 +5808,53 @@ mod tests {
 
     fn probe_cfg() -> HttpConfig {
         HttpConfig::builder().range_probe(true).build()
+    }
+
+    #[test]
+    fn initial_range_keeps_the_body_and_validator_for_the_next_read() {
+        let (uri, reqs) = spawn_script_server(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\n\
+              Content-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123".to_vec(),
+            make_get_206("bytes 4-9/10", b"456789"),
+        ]);
+        let mut src = HttpSource::open_ranged(&uri, &probe_cfg()).unwrap();
+        assert_eq!(src.len(), 10);
+        let mut buf = [0; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        let log: Vec<_> = reqs.try_iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("get ") && log[0].contains("range: bytes=0-"));
+        assert!(log[1].contains("range: bytes=4-") && log[1].contains("if-range: \"v1\""));
+    }
+
+    #[test]
+    fn initial_range_can_still_learn_length_from_head() {
+        for first in [
+            make_get_206("bytes 0-9/*", b"0123456789"),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_vec(),
+        ] {
+            let (uri, reqs) = spawn_script_server(vec![
+                first,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nAccept-Ranges: bytes\r\n\
+                  Connection: close\r\n\r\n".to_vec(),
+                make_get_206("bytes 0-9/*", b"0123456789"),
+            ]);
+            let mut src = HttpSource::open_ranged(&uri, &probe_cfg()).unwrap();
+            let mut buf = [0; 10];
+            std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+            assert_eq!(&buf, b"0123456789");
+            let log: Vec<_> = reqs.try_iter().collect();
+            assert_eq!(log.len(), 3);
+            assert!(log[0].starts_with("GET ") && log[1].starts_with("HEAD "));
+        }
+    }
+
+    #[test]
+    fn initial_range_rejects_a_shifted_response() {
+        let (uri, _) = spawn_script_server(vec![make_get_206("bytes 1-9/10", b"123456789")]);
+        let err = HttpSource::open_ranged(&uri, &probe_cfg()).err().unwrap();
+        assert!(err.to_string().contains("first-byte-pos 1 != requested 0"));
     }
 
     #[test]
