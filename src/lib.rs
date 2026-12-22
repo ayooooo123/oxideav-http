@@ -1021,7 +1021,7 @@ impl HttpSource {
     /// once at startup. For one-off overrides without touching the
     /// global agent, use [`HttpSource::open_with_config`].
     pub fn open(uri: &str) -> Result<Self> {
-        Self::open_impl(uri, None)
+        Self::open_impl(uri, None, false)
     }
 
     /// Open a URL using a one-off agent built from `cfg`.
@@ -1030,10 +1030,17 @@ impl HttpSource {
     /// when it goes out of scope; the process-wide default agent is
     /// unaffected.
     pub fn open_with_config(uri: &str, cfg: &HttpConfig) -> Result<Self> {
-        Self::open_impl(uri, Some(cfg))
+        Self::open_impl(uri, Some(cfg), false)
     }
 
-    fn open_impl(uri: &str, cfg: Option<&HttpConfig>) -> Result<Self> {
+    /// Open for immediate reading. Start the first range while waiting
+    /// for HEAD. Only use its body if it passes the usual checks and
+    /// agrees with the representation selected by HEAD.
+    pub fn open_for_read(uri: &str, cfg: &HttpConfig) -> Result<Self> {
+        Self::open_impl(uri, Some(cfg), true)
+    }
+
+    fn open_impl(uri: &str, cfg: Option<&HttpConfig>, eager: bool) -> Result<Self> {
         let scoped: Option<Agent> = cfg.map(agent_from);
         // Driver-behaviour knobs (as opposed to agent-construction
         // knobs) are resolved per open: a scoped config wins, else the
@@ -1054,16 +1061,57 @@ impl HttpSource {
         // real coding fall under rule 3's "not listed" and steering a
         // conformant server to "send a response without any content
         // coding".
-        let head_walk = call_with_redirects(
-            head_agent,
-            RequestMethod::Head,
-            uri,
-            &[("Accept-Encoding", "identity")],
-            &knobs,
-            false,
-            &format!("HTTP HEAD {uri}"),
-        )
-        .map_err(|e| Error::other(e.to_string()))?;
+        let head = || {
+            call_with_redirects(
+                head_agent,
+                RequestMethod::Head,
+                uri,
+                &[("Accept-Encoding", "identity")],
+                &knobs,
+                false,
+                &format!("HTTP HEAD {uri}"),
+            )
+            .map_err(|e| Error::other(e.to_string()))
+        };
+        // Never put an unbounded request in a detached worker. A
+        // speculative GET is only for the supplied URL: HEAD alone
+        // decides where to follow redirects and what to retain.
+        let pending = (eager
+            && (knobs.timeout_global.is_some()
+                || (knobs.timeout_connect.is_some()
+                    && knobs.timeout_send_request.is_some()
+                    && knobs.timeout_recv_response.is_some())))
+            .then(|| {
+                let agent = head_agent.clone();
+                let uri = uri.to_owned();
+                let mut config = knobs.clone();
+                config.follow_redirects = false;
+                let (done, ready) = std::sync::mpsc::sync_channel(1);
+                let (offer, body) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new().spawn(move || {
+                    let Ok(first) = Self::first_range(&agent, &uri, &config, "prefetch", true) else {
+                        return;
+                    };
+                    // A serial origin can be blocked sending this body
+                    // before handling HEAD. Release it instead of waiting.
+                    if ready.recv_timeout(Duration::from_millis(50)).is_ok() {
+                        let _ = offer.send(first);
+                    }
+                }).ok().map(|_| (done, body))
+            }).flatten();
+        let head_walk = head()?;
+        let first = pending.and_then(|(done, body)| {
+            if head_walk.final_uri != uri || done.send(()).is_err() {
+                return None;
+            }
+            // An original GET with delayed headers must not block the
+            // ordinary conditional or redirected request.
+            body.recv_timeout(Duration::from_millis(50)).ok()
+        }).filter(|get| {
+            get.final_uri == head_walk.final_uri
+                && get.next_request_uri == head_walk.next_request_uri
+                && matches!(get.resp.status().as_u16(), 200 | 206 | 416)
+        });
         // Driver-owned redirect semantics: subsequent range GETs
         // target the open URI rewritten through the chain's permanent
         // (301/308) prefix; temporary hops (302/303/307) are re-walked
@@ -1087,6 +1135,8 @@ impl HttpSource {
                     &knobs,
                     None,
                     &format!("after HEAD status {status}"),
+                    first,
+                    None,
                 );
             }
             // RFC 9110 §10.2.3: when sent with 503 (Service Unavailable),
@@ -1129,6 +1179,7 @@ impl HttpSource {
                  driver does not decode"
             )));
         }
+        let validator = validator_with_vary_check(&format!("HTTP HEAD {uri}"), headers)?;
         let head_len = headers
             .get("content-length")
             .and_then(|v| v.to_str().ok())
@@ -1147,6 +1198,8 @@ impl HttpSource {
                     &knobs,
                     None,
                     "HEAD omitted Content-Length",
+                    first,
+                    validator.map(|tag| (head_walk.final_uri, tag)),
                 );
             }
             None => {
@@ -1199,6 +1252,8 @@ impl HttpSource {
                         &knobs,
                         Some(total_len),
                         "Accept-Ranges absent",
+                        first,
+                        validator.map(|tag| (head_walk.final_uri, tag)),
                     );
                 }
                 // Without the opt-in, preserve the historical refusal:
@@ -1211,7 +1266,14 @@ impl HttpSource {
                 )));
             }
         }
-        let validator = validator_with_vary_check(&format!("HTTP HEAD {uri}"), headers)?;
+        if let Some(get) = first.filter(|get| get.resp.status() == 206)
+            && (validator.is_none()
+                || validator_with_vary_check("HTTP GET prefetch", get.resp.headers())? == validator)
+        {
+            return Self::probe_open(
+                &request_uri, scoped, &knobs, Some(total_len), "prefetch", Some(get), None,
+            );
+        }
         Ok(Self {
             uri: request_uri,
             total_len,
@@ -1222,6 +1284,25 @@ impl HttpSource {
             body_remaining: 0,
             knobs,
         })
+    }
+
+    fn first_range(
+        client: &Agent,
+        uri: &str,
+        knobs: &HttpConfig,
+        why: &str,
+        anchored: bool,
+    ) -> Result<RedirectedResponse> {
+        call_with_redirects(
+            client,
+            RequestMethod::Get,
+            uri,
+            &[("Range", "bytes=0-"), ("Accept-Encoding", "identity")],
+            knobs,
+            anchored,
+            &format!("HTTP GET probe {uri} ({why})"),
+        )
+        .map_err(|e| Error::other(e.to_string()))
     }
 
     /// Learn the resource's metadata from a `Range: bytes=0-` GET
@@ -1250,6 +1331,8 @@ impl HttpSource {
         knobs: &HttpConfig,
         head_total: Option<u64>,
         why: &str,
+        first: Option<RedirectedResponse>,
+        selected: Option<(String, StrongValidator)>,
     ) -> Result<Self> {
         let probe_agent: &Agent = scoped.as_ref().unwrap_or_else(|| agent());
         // The probe walks redirects like the HEAD it replaces. It is
@@ -1257,16 +1340,31 @@ impl HttpSource {
         // hop (a *different* resource that answers indirectly,
         // RFC 9110 §15.4.4) is safe to follow — whatever the chain
         // ends at IS the representation this source will expose.
-        let probe_walk = call_with_redirects(
-            probe_agent,
-            RequestMethod::Get,
-            uri,
-            &[("Range", "bytes=0-"), ("Accept-Encoding", "identity")],
-            knobs,
-            false,
-            &format!("HTTP GET probe {uri} ({why})"),
-        )
-        .map_err(|e| Error::other(e.to_string()))?;
+        let mut probe_walk = match first {
+            Some(walk) => walk,
+            None => Self::first_range(probe_agent, uri, knobs, why, false)?,
+        };
+        // Never take a length from one version and bytes from another.
+        // A probe redirected to a different target (including 303) selects
+        // that target's own validator instead of carrying the old one.
+        let mut conditional = None;
+        if let Some((target, tag)) = selected
+            && target == probe_walk.final_uri
+            && matches!(probe_walk.resp.status().as_u16(), 206 | 416)
+            && validator_with_vary_check("HTTP GET probe", probe_walk.resp.headers())?.as_ref() != Some(&tag)
+        {
+            drop(probe_walk);
+            probe_walk = call_with_redirects(
+                probe_agent,
+                RequestMethod::Get,
+                uri,
+                &[("Range", "bytes=0-"), ("Accept-Encoding", "identity"), ("If-Range", tag.as_if_range())],
+                knobs,
+                true,
+                &format!("HTTP GET probe {uri} ({why})"),
+            ).map_err(|e| Error::other(e.to_string()))?;
+            conditional = Some(tag);
+        }
         let request_uri = probe_walk.next_request_uri;
         let resp = probe_walk.resp;
         let status = resp.status();
@@ -1407,6 +1505,10 @@ impl HttpSource {
             )));
         }
         let validator = validator_with_vary_check(&format!("HTTP GET probe {uri}"), headers)?;
+        if conditional.is_some() && validator.is_some() && conditional != validator {
+            return Err(Error::other(format!("HTTP GET probe {uri}: inconsistent If-Range validator")));
+        }
+        let validator = conditional.or(validator);
         // The probe response IS the first range response — hand its
         // body to the read path (with span accounting) instead of
         // discarding a perfectly good bytes 0-N transfer.
@@ -5789,6 +5891,228 @@ mod tests {
 
     fn probe_cfg() -> HttpConfig {
         HttpConfig::builder().range_probe(true).build()
+    }
+
+    // The requests may arrive in either order. Hold both responses
+    // until we have received both headers, with a bounded test timeout.
+    fn paired_server(
+        head: &'static [u8],
+        first: Vec<u8>,
+        next: Option<Vec<u8>>,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}/video", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let accept = || {
+                let (sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&sock);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut req).unwrap(), 0);
+                }
+                (sock, req.to_ascii_lowercase())
+            };
+            let mut log = Vec::new();
+            for (mut sock, req) in [accept(), accept()] {
+                let response = if req.starts_with("head ") { head } else { &first };
+                sock.write_all(response).unwrap();
+                log.push(req);
+            }
+            if let Some(response) = next {
+                let (mut sock, req) = accept();
+                sock.write_all(&response).unwrap();
+                log.push(req);
+            }
+            log
+        });
+        (uri, server)
+    }
+
+    fn eager_cfg() -> HttpConfig {
+        HttpConfig::builder()
+            .range_probe(true)
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_send_request(Some(Duration::from_secs(2)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(3)))
+            .build()
+    }
+
+    #[test]
+    fn probe_parallel_open_reuses_partial_body() {
+        let (uri, server) = paired_server(
+            HEAD_10B_BYTES,
+            make_get_206("bytes 0-3/10", b"0123"),
+            Some(make_get_206("bytes 4-9/10", b"456789")),
+        );
+        let mut src = HttpSource::open_for_read(&uri, &eager_cfg()).unwrap();
+        let mut buf = [0; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        let log = server.join().unwrap();
+        assert!(log.iter().any(|s| s.starts_with("head ")));
+        assert!(log.iter().any(|s| s.contains("range: bytes=0-")));
+        assert!(log[2].contains("range: bytes=4-"));
+    }
+
+    #[test]
+    fn probe_parallel_open_preserves_conditional_read_and_recovery() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nAccept-Ranges: bytes\r\n\
+                     ETag: \"new\"\r\nConnection: close\r\n\r\n";
+        for first in [
+            make_get_206("bytes 0-3/10", b"old!"),
+            b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec(),
+        ] {
+            let (uri, server) = paired_server(
+                head,
+                first,
+                Some(make_get_206("bytes 0-9/10", b"0123456789")),
+            );
+            let mut src = HttpSource::open_for_read(&uri, &eager_cfg()).unwrap();
+            let mut buf = [0; 10];
+            std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+            assert_eq!(&buf, b"0123456789");
+            let log = server.join().unwrap();
+            assert!(log[2].contains("if-range: \"new\""));
+            assert!(log[2].contains("range: bytes=0-"));
+        }
+    }
+
+    #[test]
+    fn probe_parallel_open_honors_partial_head_metadata() {
+        for head in [
+            &b"HTTP/1.1 200 OK\r\nETag: \"new\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nETag: \"new\"\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"[..],
+        ] {
+            let (uri, server) = paired_server(
+                head,
+                make_get_206("bytes 0-3/10", b"old!"),
+                Some(make_get_206("bytes 0-9/10", b"0123456789")),
+            );
+            let mut src = HttpSource::open_for_read(&uri, &eager_cfg()).unwrap();
+            let mut buf = [0; 10];
+            std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+            assert_eq!(&buf, b"0123456789");
+            assert!(server.join().unwrap()[2].contains("if-range: \"new\""));
+        }
+    }
+
+    #[test]
+    fn probe_parallel_open_discards_stale_length_when_head_has_only_etag() {
+        let (uri, server) = paired_server(
+            b"HTTP/1.1 200 OK\r\nETag: \"new\"\r\nConnection: close\r\n\r\n",
+            make_get_206("bytes 0-3/4", b"old!"),
+            Some(make_get_206("bytes 0-9/10", b"0123456789")),
+        );
+        let mut src = HttpSource::open_for_read(&uri, &eager_cfg()).unwrap();
+        assert_eq!(src.len(), 10);
+        let mut buf = [0; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        assert!(server.join().unwrap()[2].contains("if-range: \"new\""));
+    }
+
+    #[test]
+    fn probe_unanchored_303_does_not_reuse_the_original_validator() {
+        let (uri, reqs) = spawn_script_server(vec![
+            b"HTTP/1.1 200 OK\r\nETag: \"old\"\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            make_get_206("bytes 0-9/10", b"0123456789"),
+        ]);
+        let mut src = HttpSource::open_with_config(&uri, &eager_cfg()).unwrap();
+        let mut buf = [0; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        let end = reqs.into_iter().nth(2).unwrap().to_ascii_lowercase();
+        assert!(end.starts_with("get /target ") && !end.contains("if-range:"));
+    }
+
+    #[test]
+    fn probe_parallel_open_redirect_does_not_join_the_old_get() {
+        use std::io::{BufRead, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let accept = || {
+                let (sock, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(&sock);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(r.read_line(&mut req).unwrap(), 0);
+                }
+                (sock, req)
+            };
+            let (mut head, method) = accept();
+            let (mut get, _) = accept();
+            if method.starts_with("GET ") {
+                std::mem::swap(&mut head, &mut get);
+            }
+            head.write_all(b"HTTP/1.1 301 Moved Permanently\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let (mut h, req) = accept();
+            assert!(req.starts_with("HEAD /target "));
+            h.write_all(HEAD_10B_BYTES).unwrap();
+            let (mut g, req) = accept();
+            assert!(req.starts_with("GET /target "));
+            g.write_all(&make_get_206("bytes 0-9/10", b"0123456789")).unwrap();
+            // The old connection must still be open: the redirect was
+            // actually followed before the stalled GET timed out.
+            get.set_nonblocking(true).unwrap();
+            let waiting = std::io::Read::read(&mut get, &mut [0]).unwrap_err();
+            assert_eq!(waiting.kind(), std::io::ErrorKind::WouldBlock);
+        });
+        let mut src = HttpSource::open_for_read(&format!("http://{addr}/start"), &eager_cfg()).unwrap();
+        let mut buf = [0; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn probe_parallel_open_drops_body_if_head_is_blocked() {
+        use std::io::{BufRead, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}/video", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let accept = || {
+                let (sock, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(&sock);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(r.read_line(&mut req).unwrap(), 0);
+                }
+                (sock, req)
+            };
+            let (mut head, method) = accept();
+            let (mut get, _) = accept();
+            if method.starts_with("GET ") {
+                std::mem::swap(&mut head, &mut get);
+            }
+            get.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n").unwrap();
+            get.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            assert_eq!(std::io::Read::read(&mut get, &mut [0]).unwrap(), 0);
+            head.write_all(HEAD_10B_BYTES).unwrap();
+            let (mut retry, req) = accept();
+            assert!(req.to_ascii_lowercase().contains("range: bytes=0-"));
+            retry.write_all(&make_get_206("bytes 0-9/10", b"0123456789")).unwrap();
+        });
+        let mut src = HttpSource::open_for_read(&uri, &eager_cfg()).unwrap();
+        let mut buf = [0; 10];
+        std::io::Read::read_exact(&mut src, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn probe_parallel_open_rejects_shifted_body() {
+        let (uri, server) = paired_server(
+            HEAD_10B_BYTES,
+            make_get_206("bytes 1-9/10", b"123456789"),
+            None,
+        );
+        let err = HttpSource::open_for_read(&uri, &eager_cfg()).err().unwrap();
+        assert!(err.to_string().contains("first-byte-pos 1 != requested 0"));
+        server.join().unwrap();
     }
 
     #[test]
